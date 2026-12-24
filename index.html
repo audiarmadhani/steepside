@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Steepside</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><path d='M0 6 32 20v12H0z' fill='%23d8501f'/></svg>">
+<link rel="stylesheet" href="/src/style.css">
+</head>
+<body>
+<canvas id="view"></canvas>
+<div id="hud">
+  <div id="place"></div>
+  <div id="clock"><span id="time"></span><span id="gap"></span></div>
+  <div id="points"></div>
+  <div id="line"></div>
+  <div id="call"></div>
+  <div id="way"></div>
+  <div id="balance"><i></i></div>
+  <div id="trick"><div class="score"></div><div class="names"></div></div>
+  <div id="hint"></div>
+  <div id="drive"><div id="speed"><b>0</b> km/h</div><div id="boost"><i></i></div></div>
+</div>
+<div id="menu">
+  <div id="shade"></div>
+  <div id="title"><h1>Steepside</h1><div class="slope"></div></div>
+  <section id="panel"><h2></h2><p class="lead"></p><div class="table"></div><ul></ul><p class="note"></p></section>
+</div>
+<div id="watch">Replay<span>Press any key to go back</span></div>
+<div id="load"><h1>Steepside</h1><div class="slope"><i></i></div><p>Opening the road</p></div>
+<script type="module" src="/src/main.ts"></script>
+</body>
+</html>

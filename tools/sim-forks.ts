@@ -1,0 +1,7 @@
+// node tools/ts.mjs tools/sim-forks.ts [simDir]   What each side way costs or gives: the same person and seed with and without it, alone on the hill.
+import { drive, type Sim } from "./sim-run";
+const dir = process.argv[2] ?? "", sim = (dir ? await import(/* @vite-ignore */ `/@fs${dir}/race.ts`) : await import("../src/sim/race")) as Sim, who = ["juno", "teo", "marlow", "ines", "dov"], n = 30;
+const mean = (a: number[]) => a.reduce((x, y) => x + y, 0) / Math.max(1, a.length);
+for (const kind of ["beginner", "average", "good"] as const) { const base = Array.from({ length: n }, (_, i) => drive(sim, kind, who[i % 5], 500 + i, { rivals: false, only: 0 }));
+  for (const [only, a, b] of [[1, 9, 14], [2, 14, 19], [3, 19, 25]] as const) { const went = Array.from({ length: n }, (_, i) => drive(sim, kind, who[i % 5], 500 + i, { rivals: false, only })), ok = went.map((o, i) => [o, base[i]] as const).filter(([o]) => o.used.includes(only)), part = (o: { splits: number[] }) => o.splits[b] - o.splits[a], falls = (o: { falls: { t: number }[]; splits: number[] }) => o.falls.filter((f) => f.t >= o.splits[a] && f.t < o.splits[b]).length;
+    console.log(kind, ["", "stairs", "roofs", "canal"][only], `made it ${ok.length}/${n}, seconds over ${a * 100}-${b * 100} m: with ${mean(ok.map(([o]) => part(o))).toFixed(1)} without ${mean(ok.map(([, o]) => part(o))).toFixed(1)}, falls there ${mean(ok.map(([o]) => falls(o))).toFixed(2)} against ${mean(ok.map(([, o]) => falls(o))).toFixed(2)}, score ${mean(ok.map(([o, q]) => o.score - q.score)).toFixed(0)}`); } }

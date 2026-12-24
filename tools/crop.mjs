@@ -1,0 +1,2 @@
+// node tools/crop.mjs out.jpg w h  in x y [in x y ...]   Pieces of pictures at their real pixels, side by side.
+import sharp from 'sharp'; const [out, w, h, ...a] = process.argv.slice(2), W = +w, H = +h, n = a.length / 3; const parts = await Promise.all(Array.from({ length: n }, async (_, i) => ({ input: await sharp(a[i * 3]).extract({ left: +a[i * 3 + 1], top: +a[i * 3 + 2], width: W, height: H }).toBuffer(), left: i * W, top: 0 }))); await sharp({ create: { width: W * n, height: H, channels: 3, background: '#333' } }).composite(parts).jpeg({ quality: 92 }).toFile(out);
