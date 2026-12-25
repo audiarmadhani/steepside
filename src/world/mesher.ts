@@ -1,14 +1,14 @@
 import { BufferAttribute, BufferGeometry, Color } from "three";
-import { rng } from "../sim/math";
 
 /** Order of the scans in the texture array. */
 export const LAYERS = ["asphalt", "asphaltFine", "paving", "cobble", "stucco", "plaster", "oldPlaster", "brick", "darkBrick", "tiles", "clayRoof", "slate", "concrete", "rock", "forest", "grass"] as const;
 export type Layer = (typeof LAYERS)[number];
 /** How the shader treats a surface. */
-export const KIND = { plain: 0, road: 1, glass: 2, lamp: 3, metal: 4, gloss: 5, far: 6, wood: 7, sign: 8, land: 9, wall: 10, water: 11, cloth: 12, mural: 13 } as const;
+export const KIND = { plain: 0, road: 1, glass: 2, lamp: 3, metal: 4, gloss: 5, far: 6, wood: 7, sign: 8, land: 9, wall: 10, water: 11, cloth: 12, mural: 13, snow: 14, ice: 15, screen: 16, plate: 17 } as const;
 export type Kind = keyof typeof KIND;
 export type V = [number, number, number];
-export interface Skin { layer?: Layer; kind?: Kind; tint?: number | Color; p?: number; q?: number; light?: number }
+/** `p`, `q` mean something else for every kind (see notes in `surface.ts`); `light` is lamplight worked out by hand, 0 to 1; `dry` keeps rain and snow off, for whatever has a roof over it. */
+export interface Skin { layer?: Layer; kind?: Kind; tint?: number | Color; p?: number; q?: number; light?: number; /** Lamplight at the far end of a piece of `strip`, where it differs. */ fade?: number; dry?: boolean }
 
 const C = new Color(), tints = new Map<number, [number, number, number]>();
 const rgb = (t: number | Color): [number, number, number] => {
@@ -22,16 +22,19 @@ export const lerp3 = (a: V, b: V, t: number): V => [a[0] + (b[0] - a[0]) * t, a[
 /** Collects triangles that all share the city's one material. */
 export class Mesher {
   private pos = new Float32Array(3 << 14); private nor = new Int8Array(4 << 14); private uv = new Float32Array(2 << 14); private tint = new Uint8Array(4 << 14); private data = new Uint8Array(4 << 14); private idx: number[] = []; n = 0;
-  readonly random: () => number;
-  constructor(seed = 1) { this.random = rng(seed); }
+  /** How many more windows than on Harbour Hill are lit, as a factor. */
+  constructor(readonly windows = 1) {}
   get triangles() { return this.idx.length / 3; }
+  private small: Mesher | null = null;
+  /** Small parts that belong to this piece but are only drawn from within some 280 m: window bars, sills, pots. */
+  get trim() { return (this.small ??= new Mesher(this.windows)); }
 
   vertex(x: number, y: number, z: number, n: V, u: number, v: number, s: Skin): number {
     const i = this.n++;
     if (i * 3 + 3 > this.pos.length) { const g = <T extends Float32Array | Int8Array | Uint8Array>(a: T): T => { const b = new (a.constructor as new (n: number) => T)(a.length * 2); b.set(a as never); return b; }; this.pos = g(this.pos); this.nor = g(this.nor); this.uv = g(this.uv); this.tint = g(this.tint); this.data = g(this.data); }
     this.pos[i * 3] = x; this.pos[i * 3 + 1] = y; this.pos[i * 3 + 2] = z; this.nor[i * 4] = n[0] * 127; this.nor[i * 4 + 1] = n[1] * 127; this.nor[i * 4 + 2] = n[2] * 127; this.uv[i * 2] = u; this.uv[i * 2 + 1] = v;
     const c = rgb(s.tint ?? 0xffffff); for (let k = 0; k < 3; k++) this.tint[i * 4 + k] = Math.min(255, Math.sqrt(c[k]) * 255); this.tint[i * 4 + 3] = (s.light ?? 0) * 255;
-    this.data[i * 4] = s.layer ? LAYERS.indexOf(s.layer) : 12; this.data[i * 4 + 1] = KIND[s.kind ?? "plain"]; this.data[i * 4 + 2] = s.p ?? 0; this.data[i * 4 + 3] = s.q ?? 0; return i;
+    this.data[i * 4] = (s.layer ? LAYERS.indexOf(s.layer) : 12) + (s.dry ? 16 : 0); this.data[i * 4 + 1] = KIND[s.kind ?? "plain"]; this.data[i * 4 + 2] = s.p ?? 0; this.data[i * 4 + 3] = s.q ?? 0; return i;
   }
   tri(a: number, b: number, c: number) { this.idx.push(a, b, c); }
   face(a: number, b: number, c: number, d: number) { this.idx.push(a, b, c, a, c, d); }

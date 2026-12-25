@@ -1,0 +1,6 @@
+body.ending #hint { opacity: 0; }
+/* The still picture of a close finish, and the place once it is decided. */
+#photo { position: fixed; left: 2.6rem; top: 1.7rem; font-weight: 800; opacity: 0; pointer-events: none; text-shadow: 0 1px 2px #0a0c1288, 0 2px 14px #0a0c12aa; font-variant-numeric: tabular-nums; } #photo.on { opacity: 1; }
+#photo b { display: block; font-size: 5.2rem; line-height: 1; letter-spacing: -0.03em; } #photo span { font-size: 1.9rem; font-weight: 600; }
+#photo::before { content: ""; position: fixed; inset: 0; background: #fff; opacity: 0; } #photo.still::before { animation: flash 0.28s ease-out; } @keyframes flash { from { opacity: 0.75; } to { opacity: 0; } }
+@media (prefers-reduced-motion: reduce) { #photo.still::before { animation: none; } }

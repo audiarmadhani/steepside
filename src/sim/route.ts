@@ -1,6 +1,34 @@
 import { clamp, mix } from "./math";
 
-export type Zone = "hill" | "town" | "steep" | "market" | "tunnel" | "pier" | "stairs" | "roof" | "canal";
+/** What the wheels are on. */
+export type Kind = "road" | "walk" | "ramp" | "top" | "stairs" | "roof" | "canal" | "wood" | "ice" | "snow" | "metal" | "stone";
+/** How a stretch of a route behaves. Every course names its own zones; one without a style is an ordinary road. */
+export interface ZoneStyle {
+  /** On "road" the pavements count as "walk"; any other kind goes all the way across. */
+  ground: Kind;
+  /** Height of the pavement above the road, metres. 0.13 unless given. */
+  kerb?: number;
+  /** 1 is damp asphalt. Lower turns, brakes and pushes less well: 0.55 is ice. */
+  grip?: number;
+  /** Metres a second people are helped up to here even when they do nothing. 13 on a road; 20 keeps a jump over a gap possible. */
+  run?: number;
+  /** How much faster than on a road people can roll here: 1.1 on a smooth run of ice, 0.9 in soft snow. */
+  top?: number;
+}
+export const PLAIN: ZoneStyle = { ground: "road" };
+/** What sets a side route apart. All of it is optional. */
+export interface Role {
+  /** Hollow like a canal or a bobsleigh run: how deep, and the share of the half width that is wall, curving up at the edges. `narrow` fades the walls out where the route is narrower than this. */
+  bowl?: { depth: number; wall: number; narrow?: [number, number] };
+  /** Runs side by side with the main road, so its place in the race is the nearest place on the road all the way. Otherwise only the ends are, and the middle is an even share of the rest. */
+  beside?: boolean;
+  /** Its edges may be up to a metre above whoever comes over them: roofs, ledges, decks. */
+  lip?: boolean;
+  /** Goes underneath the main road. Nobody in it can jump up through the road above. */
+  under?: boolean;
+  /** Leaves out a loop of the road, like a hairpin. The nearest place on the road is then looked for where its share of the way ends up, not next to where it left. */
+  skips?: boolean;
+}
 
 export interface Sample {
   x: number; y: number; z: number;
@@ -13,13 +41,15 @@ export interface Sample {
   half: number;
   /** Pavement on the left and right, metres. */
   walkL: number; walkR: number;
-  zone: Zone;
+  zone: string; style: ZoneStyle;
+  /** Rise per metre to the right, for banked bends. */
+  tilt: number;
 }
 export interface Spot { s: number; lat: number }
 
 /** A line down the hill with a cross-section, sampled every metre. */
 export class Route {
-  readonly length: number;
+  readonly length: number; role: Role = {};
   constructor(readonly name: string, readonly samples: Sample[]) {
     this.length = samples.length - 1;
     for (let i = 0; i < samples.length; i++) {
@@ -51,13 +81,16 @@ export class Route {
   }
   height(s: number) { const k = clamp(s, 0, this.length), i = Math.min(this.length - 1, Math.floor(k)); return mix(this.samples[i].y, this.samples[i + 1].y, k - i); }
 
+  /** Height of the bare surface away from the line, on bends that lean too. */
+  deck(s: number, lat: number) { return this.height(s) + this.near(s).tilt * lat; }
+
   /** Where a point is along this line. The hint is the last known distance; without one everything is searched. */
   locate(x: number, z: number, hint = -1): Spot {
     let best = 0, bd = Infinity;
     const search = (a: number, b: number, step: number) => {
       for (let i = Math.max(0, a); i <= Math.min(this.length, b); i += step) { const p = this.samples[i], d = (p.x - x) ** 2 + (p.z - z) ** 2; if (d < bd) { bd = d; best = i; } }
     };
-    if (hint < 0) { search(0, this.length, 8); search(best - 8, best + 8, 1); } else { const h = Math.round(hint); search(h - 7, h + 7, 1); }
+    if (hint < 0) { search(0, this.length, 8); search(best - 8, best + 8, 1); } else { const h = clamp(Math.round(hint), 0, this.length); search(h - 7, h + 7, 1); }
     const p = this.samples[best], dx = x - p.x, dz = z - p.z;
     const along = dx * p.fx + dz * p.fz;
     const s = best + along / Math.max(0.3, 1 - p.curve * (dx * p.rx + dz * p.rz));
@@ -67,28 +100,30 @@ export class Route {
   }
 }
 
-export interface Leg { len: number; turn?: number; grade: number; half?: number; walk?: number; zone?: Zone }
+export interface Leg { len: number; turn?: number; grade: number; half?: number; walk?: number; zone?: string;
+  /** Degrees the bend leans inwards. */
+  bank?: number }
 
 /** Builds the main line from legs, like giving directions: go this far, turning this much, this steeply. */
 export function drawRoute(name: string, startY: number, legs: Leg[]): Route {
-  const curve: number[] = [], grade: number[] = [], half: number[] = [], walk: number[] = [], zone: Zone[] = [];
-  let h = 5, w = 2.6, z: Zone = "hill";
+  const curve: number[] = [], grade: number[] = [], half: number[] = [], walk: number[] = [], bank: number[] = [], zone: string[] = [];
+  let h = 5, w = 2.6, z = "road";
   for (const l of legs) {
     h = l.half ?? h; w = l.walk ?? w; z = l.zone ?? z;
-    for (let i = 0; i < l.len; i++) { curve.push(((l.turn ?? 0) * Math.PI) / 180 / l.len); grade.push(l.grade); half.push(h); walk.push(w); zone.push(z); }
+    for (let i = 0; i < l.len; i++) { curve.push(((l.turn ?? 0) * Math.PI) / 180 / l.len); grade.push(l.grade); half.push(h); walk.push(w); bank.push(-Math.sign(l.turn ?? 0) * Math.tan(((l.bank ?? 0) * Math.PI) / 180)); zone.push(z); }
   }
   const blur = (a: number[], r: number) => a.map((_, i) => { let s = 0, n = 0; for (let k = -r; k <= r; k++) { const v = a[clamp(i + k, 0, a.length - 1)]; s += v; n++; } return s / n; });
-  const c = blur(blur(curve, 9), 5), g = blur(grade, 3), H = blur(half, 8), W = blur(walk, 6);
+  const c = blur(blur(curve, 9), 5), g = blur(grade, 3), H = blur(half, 8), W = blur(walk, 6), B = bank.some(Boolean) ? blur(blur(bank, 8), 5) : bank;
   const out: Sample[] = []; let x = 0, y = startY, zz = 0, head = 0;
   for (let i = 0; i < c.length; i++) {
-    out.push({ x, y, z: zz, fx: 0, fz: -1, rx: 1, rz: 0, heading: head, slope: 0, curve: 0, half: H[i], walkL: W[i], walkR: W[i], zone: zone[i] });
+    out.push({ x, y, z: zz, fx: 0, fz: -1, rx: 1, rz: 0, heading: head, slope: 0, curve: 0, half: H[i], walkL: W[i], walkR: W[i], zone: zone[i], style: PLAIN, tilt: B[i] || 0 });
     head += c[i]; x += Math.sin(head); zz -= Math.cos(head); y -= g[i];
   }
   return new Route(name, out);
 }
 
 /** A side line through given points, resampled to one metre. `heights` sets y from the share of the way. */
-export function threadRoute(name: string, points: { x: number; z: number }[], heights: (t: number, s: number, total: number) => number, half: (t: number) => number, zone: Zone): Route {
+export function threadRoute(name: string, points: { x: number; z: number }[], heights: (t: number, s: number, total: number) => number, half: (t: number) => number, zone: string): Route {
   const P = points, dense: { x: number; z: number }[] = [];
   const get = (i: number) => P[clamp(i, 0, P.length - 1)];
   for (let i = 0; i < P.length - 1; i++) for (let k = 0; k < 60; k++) {
@@ -102,7 +137,7 @@ export function threadRoute(name: string, points: { x: number; z: number }[], he
   for (let i = 0, k = 0; i <= n; i++) {
     const at = (i / n) * total; while (k < acc.length - 2 && acc[k + 1] < at) k++;
     const t = clamp((at - acc[k]) / (acc[k + 1] - acc[k] || 1), 0, 1);
-    out.push({ x: mix(dense[k].x, dense[k + 1].x, t), y: heights(i / n, i, n), z: mix(dense[k].z, dense[k + 1].z, t), fx: 0, fz: -1, rx: 1, rz: 0, heading: 0, slope: 0, curve: 0, half: half(i / n), walkL: 0, walkR: 0, zone });
+    out.push({ x: mix(dense[k].x, dense[k + 1].x, t), y: heights(i / n, i, n), z: mix(dense[k].z, dense[k + 1].z, t), fx: 0, fz: -1, rx: 1, rz: 0, heading: 0, slope: 0, curve: 0, half: half(i / n), walkL: 0, walkR: 0, zone, style: PLAIN, tilt: 0 });
   }
   return new Route(name, out);
 }

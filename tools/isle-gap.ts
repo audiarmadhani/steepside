@@ -1,0 +1,3 @@
+// COURSE=isle node tools/ts.mjs tools/isle-gap.ts   Where the edges of the roofs' gaps lie beside the road.
+import { build } from "./course"; const c = build(), [m, r] = c.routes;
+for (const g of c.gaps.filter((g) => g.route === 1)) for (const s of [g.from - 6, g.from, (g.from + g.to) / 2, g.to, g.to + 6]) for (const l of [-3, 0, 3]) { const p = r.point(s, l, { x: 0, y: 0, z: 0 }), q = m.locate(p.x, p.z), n = m.near(q.s); console.log(s.toFixed(0), l, "main", q.s.toFixed(0), q.lat.toFixed(1), "road", (-n.half - n.walkL).toFixed(1), (n.half + n.walkR).toFixed(1), "above", (p.y - m.height(q.s)).toFixed(1)); }

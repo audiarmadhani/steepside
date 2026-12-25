@@ -1,5 +1,6 @@
 import { Matrix4, Quaternion, Vector3 } from "three";
-import type { Block, Terrain } from "../sim/course";
+import { type Block, crossHeight, type Terrain } from "../sim/course";
+import { clamp } from "../sim/math";
 import type { Skater } from "../sim/skater";
 import { matrixOf, type Props } from "../world/props";
 import type { Sparks } from "./sparks";
@@ -17,7 +18,7 @@ export class Loose {
     this.things.push({ id, route, p: pos, v: new Vector3(vx * 0.95 + r(1) * 2.5, 3.4 + r(2) * 1.2, vz * 0.95 + r(3) * 2.5), q, w: new Vector3(vz * 0.45 + r(4) * 3, r(5) * 6, -vx * 0.45 + r(6) * 3), scale: sc.x, asleep: 0 }); for (let i = 0; i < 14; i++) this.fx.add("chip", pos.x, pos.y + 0.4, pos.z, vx * 0.6 + (Math.random() - 0.5) * 6, 1 + Math.random() * 4, vz * 0.6 + (Math.random() - 0.5) * 6, 0.012 + Math.random() * 0.025, 1.4, 0, pos.y + 0.02);
   }
   update(dt: number) {
-    for (const t of this.things) { if (t.asleep > 0.6) continue; const R = this.terrain.course.routes[t.route]; t.v.y -= 13 * dt; t.p.addScaledVector(t.v, dt); const q = R.locate(t.p.x, t.p.z), near = R.near(q.s), lo = -(near.half + near.walkL) + 0.4, hi = near.half + near.walkR - 0.4, y = R.height(q.s) + (Math.abs(q.lat) > near.half ? 0.13 : 0);
+    for (const t of this.things) { if (t.asleep > 0.6) continue; const R = this.terrain.course.routes[t.route]; t.v.y -= 13 * dt; t.p.addScaledVector(t.v, dt); const q = R.locate(t.p.x, t.p.z), near = R.near(q.s), lo = -(near.half + near.walkL) + 0.4, hi = near.half + near.walkR - 0.4, y = R.height(q.s) + crossHeight(R, q.s, clamp(q.lat, lo, hi));
       if (q.lat < lo || q.lat > hi) { const out = (q.lat < lo ? lo : hi) - q.lat; t.p.x += near.rx * out; t.p.z += near.rz * out; const w = t.v.x * near.rx + t.v.z * near.rz; t.v.x -= near.rx * w * 1.4; t.v.z -= near.rz * w * 1.4; }
       // Resting height grows with how far it has tipped over, so it lies on its side and doesn't sink.
       const up = Math.abs(S.set(0, 1, 0).applyQuaternion(t.q).y), low = y + (1 - up) * 0.26 * t.scale; if (t.p.y < low) { t.p.y = low; if (t.v.y < 0) t.v.y *= -0.32; const f = Math.exp(-2.1 * dt * (Math.abs(t.v.y) < 1 ? 1.6 : 1)); t.v.x *= f; t.v.z *= f; t.w.multiplyScalar(Math.exp(-2.6 * dt)); }

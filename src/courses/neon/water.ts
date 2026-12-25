@@ -1,0 +1,15 @@
+import { BufferAttribute, BufferGeometry, Mesh, MeshStandardMaterial } from "three";
+import { lit } from "../../render/lit";
+import { BANK, river } from "./land";
+
+let water: MeshStandardMaterial | null = null;
+/** The river: ripples that draw the lights of the other bank out into long streaks. What the last picture doesn't show is looked up as if it stood far away. */
+export function riverWater(): Mesh {
+  const g = new BufferGeometry(), p = [river(-700, -2), river(-700, BANK.wide + 10), river(1500, BANK.wide + 10), river(1500, -2)]; g.setAttribute("position", new BufferAttribute(new Float32Array(p.flatMap(([x, z]) => [x, 0, z])), 3)); g.setAttribute("normal", new BufferAttribute(new Float32Array([0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0]), 3)); g.setAttribute("uv", new BufferAttribute(new Float32Array(8), 2)); g.setIndex([0, 1, 2, 0, 2, 3]);
+  water ??= lit(new MeshStandardMaterial({ roughness: 0.1 }), { key: "ward-river", mirror: true, head: "uniform vec3 uSea, uSeaLight; float s2(vec2 p) { vec3 q = fract(vec3(p.xyx) * 0.1031); q += dot(q, q.yzx + 33.33); return fract((q.x + q.y) * q.z); } float sn(vec2 p) { vec2 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f); return mix(mix(s2(i), s2(i + vec2(1, 0)), f.x), mix(s2(i + vec2(0, 1)), s2(i + vec2(1, 1)), f.x), f.y); }",
+    surface: /* glsl */ `float d = length(vViewPosition); vec2 t = vec2(0.0), w = gWorld.xz; float k = 0.12, a = 0.3; for (int i = 0; i < 5; i++) { w = mat2(0.8, 0.6, -0.6, 0.8) * w; vec2 u = w * k + uTime * vec2(0.16, 0.27) * (1.0 + float(i) * 0.4); float n = sn(u); t += vec2(sn(u + vec2(0.1, 0.0)) - n, sn(u + vec2(0.0, 0.1)) - n) * 10.0 * a * exp(-d * k * 0.012); k *= 2.1; a *= 0.62; }
+      vec3 look = normalize(gWorld - cameraPosition), n = normalize(vec3(t.x * 0.05, 1.0, t.y * 0.05)), way = reflect(look, n); way.y = max(way.y, 0.01); vec3 c = vec3(0.0); float sum = 0.0, calm = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))) + uTwist);
+      if (uPastSteps > 0) { vec4 near = mirrored(gWorld + vec3(0.0, 0.05, 0.0), way, 1.0, 0.3); for (int i = 0; i < 6; i++) { vec3 r = way; r.y = max(0.004, r.y * (0.55 + 0.17 * (float(i) + calm)) + (float(i) + calm - 3.0) * 0.012); vec4 q = uPastCamera * vec4(gWorld + normalize(r) * 420.0, 1.0); vec2 uv = q.xy / max(q.w, 0.01) * 0.5 + 0.5; vec2 rim = min(uv, 1.0 - uv); float e = smoothstep(0.0, 0.06, min(rim.x, rim.y)) * step(1.0, q.w); c += min(textureLod(uPast, uv, 1.5).rgb, vec3(7.0)) * e; sum += e; } vec3 far_ = sum > 0.0 ? c / sum : vec3(0.0); float sure = min(sum / 3.0, 1.0); c = mix(mix(vec3(0.012, 0.02, 0.03), far_, sure), min(near.rgb, vec3(7.0)), near.a * step(near.a, 1.0) * 0.6); }
+      c *= mix(0.3, 1.0, smoothstep(0.05, 0.45, max(c.r, max(c.g, c.b)))); /* only lights draw streaks, not the haze over the far bank */ float f = 0.03 + 0.97 * pow(1.0 - max(dot(-look, n), 0.0), 4.0); gGlow += c * f * 0.92 + uSea * 0.4; diffuseColor.rgb = vec3(0.0); gRough = 0.6; gMetal = 0.0; gMirror = 0.0;` }); water.userData.keep = true;
+  const m = new Mesh(g, water); m.userData.sea = true; m.frustumCulled = false; return m;
+}

@@ -1,0 +1,4 @@
+// node tools/ts.mjs tools/alps-trace.ts <side way> [kind] [riders] [metres]   Where pretend people who want a side way go in its first metres: road metre/lat, or side way:metre/lat.
+import { build } from "./course"; import { drive, type Sim } from "./sim-run";
+const sim = (await import("../src/sim/race")) as unknown as Sim, only = Number(process.argv[2]), kind = (process.argv[3] ?? "good") as "good", n = Number(process.argv[4] ?? 6), f = build().forks[only - 1], far = Number(process.argv[5] ?? 60);
+for (let i = 0; i < n; i++) { let line = "", next = f.from - 10; drive(sim, kind, ["juno", "teo", "marlow", "ines", "dov"][i % 5], 500 + i, { rivals: false, only, limit: 400, watch: (race) => { const k = race.skaters[0], s = k.progress; if (s > next && s < f.from + far) { next = Math.max(next + 6, s); const q = k.spots[k.route]; line += `${k.route ? "*" : ""}${q.s.toFixed(0)}/${q.lat.toFixed(1)}${k.mode === "ground" ? "" : k.mode[0]} `; } } }); console.log(i, line); }

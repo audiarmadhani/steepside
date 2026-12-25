@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { buildCourse, Terrain } from "../src/sim/course";
+import { buildCourse } from "../src/courses/harbour/course";
+import { Terrain } from "../src/sim/course";
 import { Race, STEP } from "../src/sim/race";
 import { noInput, Skater } from "../src/sim/skater";
 

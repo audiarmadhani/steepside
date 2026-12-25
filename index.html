@@ -8,26 +8,34 @@
 <link rel="stylesheet" href="/src/style.css">
 </head>
 <body>
+<noscript>Steepside needs JavaScript.</noscript>
 <canvas id="view"></canvas>
 <div id="hud">
   <div id="place"></div>
   <div id="clock"><span id="time"></span><span id="gap"></span></div>
   <div id="points"></div>
   <div id="line"></div>
+  <div id="near"><div></div><div></div></div>
   <div id="call"></div>
+  <div id="say"></div>
   <div id="way"></div>
-  <div id="balance"><i></i></div>
-  <div id="trick"><div class="score"></div><div class="names"></div></div>
+  <div id="side"></div>
+  <div id="balance"><svg viewBox="-120 -34 240 78"><path class="edge" d="M-92 -8Q0 52 92 -8"/><path class="track" d="M-92 -8Q0 52 92 -8"/><path class="bad" d="M-92 -8Q-74 4 -55 11M55 11Q74 4 92 -8"/><circle r="8.5"/></svg><kbd></kbd><kbd></kbd></div>
+  <div id="trick"><div class="score"></div><div class="names"></div><div class="left"><i></i></div></div>
   <div id="hint"></div>
-  <div id="drive"><div id="speed"><b>0</b> km/h</div><div id="boost"><i></i></div></div>
+  <div id="drive"><div id="speed"><b>0</b> km/h</div><div id="boost"><u></u><i></i></div></div>
 </div>
 <div id="menu">
+  <div id="cover"><i></i><i></i></div>
   <div id="shade"></div>
   <div id="title"><h1>Steepside</h1><div class="slope"></div></div>
-  <section id="panel"><h2></h2><p class="lead"></p><div class="table"></div><ul></ul><p class="note"></p></section>
+  <section id="panel"><h2></h2><p class="lead"></p><div class="table"></div><ul role="menu"></ul><p class="note" aria-live="polite"></p></section>
+  <div id="strip"></div>
 </div>
+<div id="count"></div>
+<div id="toast" role="status"></div>
 <div id="watch">Replay<span>Press any key to go back</span></div>
-<div id="load"><h1>Steepside</h1><div class="slope"><i></i></div><p>Opening the road</p></div>
+<div id="load"><h1>Steepside</h1><div class="slope"><i></i></div><p>Loading</p><button hidden>Try again</button></div>
 <script type="module" src="/src/main.ts"></script>
 </body>
 </html>

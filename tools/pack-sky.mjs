@@ -1,0 +1,30 @@
+// node tools/pack-sky.mjs photo.hdr <name> [quality]   Packs a photographed sky the way `loadSky` reads it: public/sky/<name>.hdr, small, with the light and all smooth gradients, and public/sky/<name>.webp in full size with how much every point differs from the small one (128 is not at all, `STOPS` each way). Only what is above the horizon is ever seen, so the rest is left out. Prints how far off it is on screen.
+import { readFileSync, writeFileSync } from 'node:fs';
+import sharp from 'sharp';
+import { FloatType } from 'three';
+import { HDRLoader } from 'three/examples/jsm/loaders/HDRLoader.js';
+/** Degrees kept below the horizon, stops of difference each way, pixels across of the small one. `render/light.ts` has all but the last as well. */
+const BELOW = 4, STOPS = 3, W0 = 512, /** Small differences get finer steps: clear blue is where every step and every block of the packing shows. */ BEND = 1.5, apart = (b) => { const v = (b - 127.5) / 127.5; return 2 ** (Math.sign(v) * Math.abs(v) ** BEND * STOPS); };
+/** Rows of light as Radiance writes them, run-length packed. */
+export function hdr(px, W, H) {
+  const parts = [Buffer.from(`#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y ${H} +X ${W}\n`)];
+  for (let y = 0; y < H; y++) { const row = [0, 1, 2, 3].map(() => new Uint8Array(W)); for (let x = 0; x < W; x++) { const i = (y * W + x) * 3, m = Math.max(px[i], px[i + 1], px[i + 2]); if (m < 1e-32) continue; const e = Math.floor(Math.log2(m)) + 1, f = 256 / 2 ** e; for (let c = 0; c < 3; c++) row[c][x] = Math.min(255, px[i + c] * f); row[3][x] = e + 128; }
+    const o = [2, 2, W >> 8, W & 255]; for (const r of row) for (let x = 0; x < W;) { let n = 1; while (x + n < W && n < 127 && r[x + n] === r[x]) n++; if (n > 3) { o.push(128 + n, r[x]); x += n; } else { let m = x; while (m < W && m - x < 128 && !(m + 3 < W && r[m] === r[m + 1] && r[m] === r[m + 2] && r[m] === r[m + 3])) m++; o.push(m - x, ...r.subarray(x, m)); x = m; } } parts.push(Buffer.from(o)); }
+  return Buffer.concat(parts);
+}
+const read = (b) => { const t = new HDRLoader().setDataType(FloatType).parse(b.buffer.slice(b.byteOffset, b.byteOffset + b.length)); return { w: t.width, h: t.height, d: t.data }; };
+export async function packSky(file, name, quality = 94) {
+  const { w: W, h: full, d } = read(readFileSync(file)), H = Math.round((full * (90 + BELOW)) / 180), k = W / W0, H0 = Math.round(H / k), low = 1e-5, L = new Float32Array(W * H * 3); for (let i = 0; i < W * H; i++) for (let c = 0; c < 3; c++) L[i * 3 + c] = Math.log2(Math.max(d[i * 4 + c], low));
+  // The small one: a soft mean of the logarithms, so that a bright edge doesn't drag its surroundings along.
+  const s = new Float32Array(W0 * H0 * 3), R = k * 1.5, w = Array.from({ length: Math.ceil(R) * 2 + 1 }, (_, i) => Math.max(0, 1 - Math.abs(i - Math.ceil(R)) / (R + 1))); const n = Math.ceil(R), across = new Float32Array(W0 * H * 3);
+  for (let y = 0; y < H; y++) for (let x = 0; x < W0; x++) { const m = Math.floor((x + 0.5) * k); let q = 0; for (let j = -n; j <= n; j++) { const a = w[j + n], i = (y * W + ((m + j + W) % W)) * 3; q += a; for (let c = 0; c < 3; c++) across[(y * W0 + x) * 3 + c] += L[i + c] * a; } for (let c = 0; c < 3; c++) across[(y * W0 + x) * 3 + c] /= q; }
+  for (let y = 0; y < H0; y++) for (let x = 0; x < W0; x++) { const m = Math.floor(((y + 0.5) * H) / H0); let q = 0; for (let j = -n; j <= n; j++) { const r = m + j; if (r < 0 || r >= H) continue; const a = w[j + n]; q += a; for (let c = 0; c < 3; c++) s[(y * W0 + x) * 3 + c] += across[(r * W0 + x) * 3 + c] * a; } for (let c = 0; c < 3; c++) s[(y * W0 + x) * 3 + c] = 2 ** (s[(y * W0 + x) * 3 + c] / q); }
+  const small = hdr(s, W0, H0), b = read(small).d, out = Buffer.alloc(W * H * 3), from = (x, y, c) => { const u = ((x + 0.5) / W) * W0 - 0.5, v = Math.min(Math.max(((y + 0.5) / H) * H0 - 0.5, 0), H0 - 1), i = Math.floor(u), j = Math.floor(v), f = u - i, g = v - j, at = (a, e) => b[(Math.min(e, H0 - 1) * W0 + ((a + W0) % W0)) * 4 + c]; return (at(i, j) * (1 - f) + at(i + 1, j) * f) * (1 - g) + (at(i, j + 1) * (1 - f) + at(i + 1, j + 1) * f) * g; };
+  let cut = 0; for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) for (let c = 0; c < 3; c++) { const i = (y * W + x) * 3 + c, e = L[i] - Math.log2(Math.max(from(x, y, c), low)); if (Math.abs(e) > STOPS) cut++; out[i] = Math.round(Math.min(255, Math.max(0, 127.5 + Math.sign(e) * Math.abs(e / STOPS) ** (1 / BEND) * 127.5))); }
+  const webp = await sharp(out, { raw: { width: W, height: H, channels: 3 } }).webp({ quality, smartSubsample: true, effort: 6 }).toBuffer(); writeFileSync(`public/sky/${name}.hdr`, small); writeFileSync(`public/sky/${name}.webp`, webp);
+  // What the game shows of it, roughly: bright cloud held back, then the film curve.
+  const back = await sharp(webp).raw().toBuffer(), show = (r, g, bl) => { const p = Math.max(r, g, bl), q = 0.8 / (1 + Math.max(p - 0.9, 0) * 0.32); return [r, g, bl].map((v) => { let x = (v * q * 0.8) / 0.6; x = (x * (x + 0.0245786) - 0.000090537) / (x * (0.983729 * x + 0.432951) + 0.238081); x = Math.min(1, Math.max(0, x)); return 255 * (x < 0.0031308 ? 12.92 * x : 1.055 * x ** (1 / 2.4) - 0.055); }); };
+  let sum = 0, m = 0; const off = new Uint32Array(256); let bias = 0; for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) { const i = (y * W + x) * 3, A = show(2 ** L[i], 2 ** L[i + 1], 2 ** L[i + 2]), B = show(...[0, 1, 2].map((c) => from(x, y, c) * apart(back[i + c]))); for (let c = 0; c < 3; c++) { const e = B[c] - A[c], a = Math.abs(e); bias += e; sum += a; m = Math.max(m, a); off[Math.min(255, Math.round(a))]++; } }
+  const all = W * H * 3; let acc = 0, p99 = 0; for (let i = 0; i < 256; i++) { acc += off[i]; if (acc > all * 0.999) { p99 = i; break; } } console.log(`${name}: ${W}x${H}, ${(small.length / 1e3).toFixed(0)} + ${(webp.length / 1e3).toFixed(0)} kB. Off by ${(sum / all).toFixed(2)} of 255 on average (bias ${(bias / all).toFixed(2)}), 99.9 % within ${p99}, at most ${m.toFixed(0)}; ${((100 * cut) / all).toFixed(3)} % cut off`);
+}
+if (process.argv[1]?.endsWith('pack-sky.mjs')) await packSky(process.argv[2], process.argv[3], +(process.argv[4] ?? 94));
