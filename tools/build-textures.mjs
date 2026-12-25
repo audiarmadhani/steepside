@@ -1,6 +1,6 @@
 // node tools/build-textures.mjs <polyhaven dir> <makehuman pack>   Packs CC0 scans into what the game loads.
 import sharp from 'sharp';
-import { existsSync, copyFileSync } from 'node:fs';
+import { existsSync } from 'node:fs'; import { packSky } from './pack-sky.mjs';
 const [PH, MH] = process.argv.slice(2);
 const OUT = 'public/tex';
 /** Order matters: src/world/layers.ts names the same list. */
@@ -77,4 +77,4 @@ await Promise.all([
   }),
   ...['pine_bark', 'bark_brown_02'].flatMap((b) => [sharp(`${PH}/tex/${b}/diffuse.jpg`).resize(512).webp().toFile(`${OUT}/${b}_c.webp`), sharp(`${PH}/tex/${b}/nor_gl.jpg`).resize(512).webp({ quality: 90 }).toFile(`${OUT}/${b}_n.webp`)]),
 ]);
-for (const n of ['belfast_sunset_puresky', 'industrial_sunset_puresky']) for (const r of ['1k', '4k']) copyFileSync(`${PH}/sky/${n}_${r}.hdr`, `public/sky/${n}_${r}.hdr`);
+for (const n of ['belfast_sunset_puresky_4k', 'industrial_sunset_puresky_1k']) await packSky(`${PH}/sky/${n}.hdr`, n);

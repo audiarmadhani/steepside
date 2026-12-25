@@ -1,9 +1,9 @@
-// node tools/where.mjs seconds   Switches parts of the picture off one at a time to see what each costs, on a double-pixel screen.
+// [COURSE=id] node tools/where.mjs seconds   Switches parts of the picture off one at a time to see what each costs, on a double-pixel screen.
 import { chromium } from 'playwright-core';
-import { turn } from './lock.mjs';
+import { course, turn } from './lock.mjs';
 const secs = process.argv[2] ?? '25'; await turn(); const browser = await chromium.launch({ channel: 'chrome', headless: true, args: ['--use-angle=metal', '--ignore-gpu-blocklist', '--enable-gpu', '--mute-audio'] }); const stop = setTimeout(() => { console.log('TIMEOUT'); browser.close().finally(() => process.exit(1)); }, 90000);
 try {
-  const page = await browser.newPage({ viewport: { width: 1470, height: 830 }, deviceScaleFactor: 2 }); page.on('pageerror', (e) => console.log(e.message)); await page.goto('http://localhost:5341/?debug&still&auto&seed=1'); await page.waitForFunction(() => window.__ready === true, null, { timeout: 50000 });
+  const page = await browser.newPage({ viewport: { width: 1470, height: 830 }, deviceScaleFactor: 2 }); page.on('pageerror', (e) => console.log(e.message)); await page.goto('http://localhost:' + (process.env.PORT ?? 5341) + '/?debug&still&auto&seed=1' + course); await page.waitForFunction(() => window.__ready === true, null, { timeout: 50000 });
   console.log(await page.evaluate(async (s) => {
     const g = window.__g; await g.go(true); g.skip(+s); const gl = g.stage.renderer.getContext(), px = new Uint8Array(4), P = g.pipe, sc = g.stage.scene, out = [];
     const base = () => { const v = P.vis; const t = one(16); return t; }; const one = (n) => { for (let i = 0; i < 3; i++) g.tickAll(0); gl.readPixels(0, 0, 1, 1, 6408, 5121, px); const t = performance.now(); for (let i = 0; i < n; i++) g.tickAll(0); gl.readPixels(0, 0, 1, 1, 6408, 5121, px); return (performance.now() - t) / n; };

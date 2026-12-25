@@ -1,6 +1,7 @@
 // node tools/build-riders.mjs <makehuman pack> <makehuman base data> [output folder]
-// Shapes MakeHuman's CC0 body, fits CC0 clothes and hair to it, and writes public/riders/<name>.bin.
-import { readFileSync, writeFileSync, existsSync } from 'node:fs';
+// Shapes MakeHuman's CC0 body, fits CC0 clothes and hair to it, and writes public/riders/<name>.bin. Also grows the cloth in public/tex/wear_<name>.webp over its own edges, so run it after build-textures.
+import { readFileSync, writeFileSync, existsSync } from 'node:fs'; import { gzipSync } from 'node:zlib';
+import sharp from 'sharp';
 const [PACK, BASE, OUT = 'public/riders'] = process.argv.slice(2);
 const text = (p) => readFileSync(p, 'utf8');
 
@@ -30,11 +31,11 @@ const rawWeights = JSON.parse(text(`${BASE}/default_weights.mhw`)).weights;
 // The game's own, smaller skeleton. Every MakeHuman bone ends up in one of these.
 const BONES = ['hips', 'spine1', 'spine2', 'chest', 'neck', 'head'];
 for (const s of ['L', 'R']) {
-  BONES.push(`clav.${s}`, `arm.${s}`, `fore.${s}`, `wrist.${s}`, `hand.${s}`, `thigh.${s}`, `shin.${s}`, `foot.${s}`, `toe.${s}`);
+  BONES.push(`clav.${s}`, `arm.${s}`, `bicep.${s}`, `fore.${s}`, `wrist.${s}`, `hand.${s}`, `thigh.${s}`, `shin.${s}`, `foot.${s}`, `toe.${s}`);
   for (let f = 1; f <= 5; f++) for (let k = 1; k <= 3; k++) BONES.push(`f${f}${k}.${s}`);
 }
 const HEADS = { hips: 'root', spine1: 'spine04', spine2: 'spine03', chest: 'spine02', neck: 'neck01', head: 'head' };
-for (const s of ['L', 'R']) Object.assign(HEADS, { [`clav.${s}`]: `clavicle.${s}`, [`arm.${s}`]: `upperarm01.${s}`, [`fore.${s}`]: `lowerarm01.${s}`, [`wrist.${s}`]: `lowerarm02.${s}`, [`hand.${s}`]: `wrist.${s}`, [`thigh.${s}`]: `upperleg01.${s}`, [`shin.${s}`]: `lowerleg01.${s}`, [`foot.${s}`]: `foot.${s}`, [`toe.${s}`]: `toe2-1.${s}` });
+for (const s of ['L', 'R']) Object.assign(HEADS, { [`clav.${s}`]: `clavicle.${s}`, [`arm.${s}`]: `upperarm01.${s}`, [`bicep.${s}`]: `upperarm02.${s}`, [`fore.${s}`]: `lowerarm01.${s}`, [`wrist.${s}`]: `lowerarm02.${s}`, [`hand.${s}`]: `wrist.${s}`, [`thigh.${s}`]: `upperleg01.${s}`, [`shin.${s}`]: `lowerleg01.${s}`, [`foot.${s}`]: `foot.${s}`, [`toe.${s}`]: `toe2-1.${s}` });
 const own = (bone) => {
   const s = bone.endsWith('.L') ? 'L' : bone.endsWith('.R') ? 'R' : '';
   const n = bone.replace(/\.[LR]$/, '');
@@ -44,7 +45,8 @@ const own = (bone) => {
   if (n === 'spine02' || n === 'spine01' || n === 'breast') return 'chest';
   if (/^neck/.test(n)) return 'neck';
   if (n === 'clavicle' || n === 'shoulder01') return `clav.${s}`;
-  if (/^upperarm/.test(n)) return `arm.${s}`;
+  if (n === 'upperarm01') return `arm.${s}`;
+  if (n === 'upperarm02') return `bicep.${s}`;
   if (n === 'lowerarm01') return `fore.${s}`;
   if (n === 'lowerarm02') return `wrist.${s}`;
   if (n === 'wrist' || /^metacarpal/.test(n)) return `hand.${s}`;
@@ -143,6 +145,11 @@ function clear(mesh, ids, other, middle, fix, follow = () => 0) {
   }
   for (const [i, p] of next) mesh.at[i] = p; return moved;
 }
+/** Evens out which bones pull on neighbouring points, so cloth spreads over a joint instead of folding into flaps. */
+function soften(mesh, ids, much, rounds) {
+  const near = new Map(); for (const t of mesh.tris) for (let k = 0; k < 3; k++) { const a = t[k]; if (!near.has(a)) near.set(a, new Set()); near.get(a).add(t[(k + 1) % 3]).add(t[(k + 2) % 3]); }
+  for (let n = 0; n < rounds; n++) { const next = new Map(); for (const i of ids) { const a = much(mesh.at[i]) * 0.6, by = [...(near.get(i) ?? [])]; if (a <= 0.01 || !by.length) continue; const w = new Map(); for (const [b, x] of mesh.weight[i]) w.set(b, x * (1 - a)); for (const j of by) for (const [b, x] of mesh.weight[j]) w.set(b, (w.get(b) ?? 0) + (x * a) / by.length); next.set(i, w); } for (const [i, w] of next) mesh.weight[i] = w; }
+}
 /** Which separate piece of cloth every vertex belongs to. */
 function pieces(obj) {
   const par = obj.v.map((_, i) => i), f = (a) => (par[a] === a ? a : (par[a] = f(par[a])));
@@ -160,6 +167,31 @@ function settleUv(name, obj, legs) {
     if (uv[0] !== was[0] || uv[1] !== was[1]) moved++;
   }
   return moved;
+}
+
+/** Lets the cloth in the pictures run on past its edges. Seams lie a little over the line, and showed the empty background there as slits in jacket, hip and crotch. */
+async function mend(name, obj) {
+  const file = `public/tex/wear_${name}.webp`, { data: px, info } = await sharp(file).removeAlpha().raw().toBuffer({ resolveWithObject: true }), W = info.width, H = info.height, on = new Uint8Array(W * H);
+  for (const { c } of obj.faces) for (let k = 2; k < c.length; k++) {
+    const [a, b, d] = [c[0], c[k - 1], c[k]].map(([, t]) => [obj.vt[t][0] * W, (1 - obj.vt[t][1]) * H]), det = (b[0] - a[0]) * (d[1] - a[1]) - (b[1] - a[1]) * (d[0] - a[0]); if (Math.abs(det) < 1e-9) continue;
+    for (let y = Math.max(0, Math.floor(Math.min(a[1], b[1], d[1]))); y <= Math.min(H - 1, Math.max(a[1], b[1], d[1])); y++) for (let x = Math.max(0, Math.floor(Math.min(a[0], b[0], d[0]))); x <= Math.min(W - 1, Math.max(a[0], b[0], d[0])); x++) {
+      const u = ((x + 0.5 - a[0]) * (d[1] - a[1]) - (y + 0.5 - a[1]) * (d[0] - a[0])) / det, v = ((b[0] - a[0]) * (y + 0.5 - a[1]) - (b[1] - a[1]) * (x + 0.5 - a[0])) / det; if (u >= 0 && v >= 0 && u + v <= 1) on[y * W + x] = 1;
+    }
+  }
+  const near = (i, f) => { const x = i % W; if (x) f(i - 1); if (x < W - 1) f(i + 1); if (i >= W) f(i - W); if (i < W * (H - 1)) f(i + W); };
+  // The background is what fills most of the picture outside the pieces, in one or two flat colours that the cloth itself hardly has.
+  const many = new Map(), used = new Map(), hue = (i) => (px[i * 3] >> 3) * 4096 + (px[i * 3 + 1] >> 3) * 64 + (px[i * 3 + 2] >> 3); let empty = 0; for (let i = 0; i < W * H; i++) if (!on[i]) { empty++; many.set(hue(i), (many.get(hue(i)) ?? 0) + 1); } else used.set(hue(i), (used.get(hue(i)) ?? 0) + 1);
+  const flat = [...many].filter(([h, n]) => n > empty * 0.07 && (used.get(h) ?? 0) < n * 0.2).map(([h]) => [((h >> 12) << 3) + 4, (((h >> 6) & 63) << 3) + 4, ((h & 63) << 3) + 4]), blank = (i) => flat.some((c) => Math.max(...c.map((x, k) => Math.abs(px[i * 3 + k] - x))) < 11); console.log(name, 'background', flat.join(' | '));
+  // Background that reaches in under the edge of a piece, then the mixed pixels beside it.
+  let ring = []; for (let i = 0; i < W * H; i++) if (!on[i]) ring.push(i); let bad = 0;
+  for (let n = 0; n < 16; n++) { const next = []; for (const i of ring) near(i, (j) => { if (on[j] && blank(j)) { on[j] = 0; next.push(j); bad++; } }); ring = next; }
+  if (name === 'dov') for (let i = 0; i < W * H; i++) if (px[i * 3] + px[i * 3 + 1] + px[i * 3 + 2] < 110 && i > W * H * 0.2) on[i] = 0;
+  // Only next to background: a hem's stripe lies right on the edge of its piece and must stay whole.
+  ring = []; const foul = new Uint8Array(W * H); for (let i = 0; i < W * H; i++) if (!on[i] && (blank(i) || name === 'dov')) { foul[i] = 1; ring.push(i); }
+  for (let n = 0; n < 2; n++) { const next = []; for (const i of ring) near(i, (j) => { if (!foul[j]) { foul[j] = 1; on[j] = 0; next.push(j); } }); ring = next; }
+  ring = []; for (let i = 0; i < W * H; i++) if (on[i]) ring.push(i);
+  while (ring.length) { const next = []; for (const i of ring) near(i, (j) => { if (!on[j]) { on[j] = 1; for (let k = 0; k < 3; k++) px[j * 3 + k] = px[i * 3 + k]; next.push(j); } }); ring = next; }
+  writeFileSync(file, await sharp(px, { raw: { width: W, height: H, channels: 3 } }).webp({ quality: 90 }).toBuffer()); return bad;
 }
 
 for (const [name, r] of Object.entries(RIDERS)) {
@@ -189,17 +221,23 @@ for (const [name, r] of Object.entries(RIDERS)) {
   const inLeg = (p) => along(['thigh', 'shin', 'foot'].map((b) => head(`${b}.${p[0] > 0 ? 'L' : 'R'}`)), p), inTrunk = (p) => { const c = along(['chest', 'spine2', 'spine1', 'hips'].map(head), p); return [0, 0, c[2] + 0.035]; };
   const [wear, shoes] = layers, part_ = (ids) => { const s = new Set(ids); return { ...wear, at: wear.at, tris: wear.tris.filter((t) => s.has(t[0])) }; };
   const sets = pieces(wear.obj), low_ = (ids) => ids.reduce((m, i) => Math.min(m, wear.at[i][1]), 9), legIds = sets.filter((x) => low_(x) < 0.4).sort((a, b) => b.length - a.length)[0], legs = part_(legIds), legSet = new Set(legIds), topIds = sets.filter((x) => x !== legIds && x.length > 200).flat(), top = part_(topIds);
+  // The striped shirt under the jacket reaches into the armholes, where it came through whenever an arm swung across.
+  if (name === 'teo') { const shirt = new Set(sets.find((x) => x.length === 373)), side = (i) => shirt.has(i) && Math.abs(wear.at[i][0]) > 0.09; wear.obj.faces = wear.obj.faces.filter((f) => !f.c.every(([i]) => side(i))); }
   const uvs = settleUv(name, wear.obj, legSet), cuff = low_(legIds), waist = legIds.reduce((m, i) => Math.max(m, wear.at[i][1]), 0), ramp = (a, b, x) => Math.min(1, Math.max(0, (x - a) / (b - a)));
+  const fork = legIds.filter((i) => Math.abs(wear.at[i][0]) < 0.02).reduce((m, i) => Math.min(m, wear.at[i][1]), 9); soften(legs, legIds, ([x, y]) => ramp(fork - 0.16, fork - 0.06, y) * ramp(fork + 0.2, fork + 0.1, y) * ramp(0.2, 0.1, Math.abs(x)), 24);
   const sock = clear(shoes, shoes.at.map((_, i) => i).filter((i) => shoes.at[i][1] > cuff), legs, inLeg, (rad, t) => Math.min(rad, Math.max(0.012, t - 0.004 - 0.006 * ramp(cuff, cuff + 0.05, 1))), (p) => ramp(cuff - 0.01, cuff + 0.03, p[1]));
-  let hem = 0; if (topIds.length && waist < 1.2) { hem = clear(top, topIds.filter((i) => wear.at[i][1] < waist && Math.abs(wear.at[i][0]) < 0.27 && !/arm|fore|wrist|hand|f\d/.test(chief(wear.weight[i]))), legs, inTrunk, (rad, t) => Math.max(rad, t + 0.009), (p) => ramp(waist, waist - 0.03, p[1])); hem += clear(legs, legIds.filter((i) => wear.at[i][1] > waist - 0.12), top, inTrunk, (rad, t) => Math.min(rad, t - 0.006)); }
-  // Bare skin, and a dark vest and shorts where clothes may part when the body bends. Nothing of the legs: trousers cover them.
-  const trunk = /hips|spine|chest/, chest = head('arm.L')[1] - 0.07, under = (f) => f.c.every(([i]) => trunk.test(chief(weights[i])) && skin.at[i][1] < chest), seen = body.filter((f) => !f.c.every(([i]) => hidden.has(i)) && !f.c.some(([i]) => /thigh|shin|foot|toe/.test(chief(weights[i])))), vest = new Set(seen.filter(under).flatMap((f) => f.c.map(([i]) => i)));
-  let lined = 0; for (const g of [legs, ...(topIds.length ? [top] : [])]) lined += clear(skin, [...vest], g, inTrunk, (rad, t) => (rad < t + 0.03 ? Math.min(rad, t - 0.006) : rad));
+  // A ray through a wide hem can meet the other leg. A shoe that hangs from both feet draws a thread between them whenever the legs part.
+  shoes.weight.forEach((w, i) => { for (const b of [...w.keys()]) if (BONES[b].endsWith(shoes.at[i][0] > 0 ? '.R' : '.L')) w.delete(b); });
+  let hem = 0; if (topIds.length && waist < 1.2) { hem = clear(top, topIds.filter((i) => wear.at[i][1] < waist && Math.abs(wear.at[i][0]) < 0.27 && !/arm|bicep|fore|wrist|hand|f\d/.test(chief(wear.weight[i]))), legs, inTrunk, (rad, t) => Math.max(rad, t + 0.009), (p) => ramp(waist, waist - 0.03, p[1])); hem += clear(legs, legIds.filter((i) => wear.at[i][1] > waist - 0.12), top, inTrunk, (rad, t) => Math.min(rad, t - 0.006)); }
+  // Bare skin, and a dark vest and shorts where clothes may part when the body bends. Nothing of the legs below the waistband: trousers cover them.
+  const trunk = /hips|spine|chest|thigh/, chest = head('arm.L')[1] - 0.07, under = (f) => f.c.every(([i]) => trunk.test(chief(weights[i])) && skin.at[i][1] < chest), seen = body.filter((f) => !f.c.every(([i]) => hidden.has(i)) && !f.c.some(([i]) => /thigh|shin|foot|toe/.test(chief(weights[i])) && !(/thigh/.test(chief(weights[i])) && skin.at[i][1] > waist - 0.12))), vest = new Set(seen.filter(under).flatMap((f) => f.c.map(([i]) => i)));
+  let lined = 0; for (const g of [legs, ...(topIds.length ? [top] : [])]) lined += clear(skin, [...vest], g, inTrunk, (rad, t) => (rad < t + 0.03 ? Math.min(rad, t - 0.015) : rad), () => 1);
   console.log(name, `sock ${sock}, hem ${hem}, vest ${lined} of ${vest.size}, uv ${uvs}, shins ${body.filter((f) => !f.c.every(([i]) => hidden.has(i))).length - seen.length}`);
   const parts = layers.map((l) => part(l.name, l.obj, l.at, (i) => l.weight[i], () => true));
-  if (vest.size) parts.unshift(part('base', { vt: base.vt, faces: seen }, skin.at, (i) => weights[i], under));
+  if (vest.size) parts.unshift(part('base', { vt: base.vt, faces: seen }, skin.at, (i) => skin.weight[i], under));
   parts.unshift(part('body', { vt: base.vt, faces: seen }, skin.at, (i) => weights[i], (f) => !under(f)));
 
+  console.log(name, 'background under the cloth', await mend(name, wear.obj));
   const header = { bones, parts: [] }, chunks = []; let offset = 0;
   const put = (arr) => { const b = Buffer.from(arr.buffer); const o = offset; chunks.push(b); offset += b.length; const pad = (4 - (offset % 4)) % 4; if (pad) { chunks.push(Buffer.alloc(pad)); offset += pad; } return o; };
   for (const p of parts) header.parts.push({
@@ -209,6 +247,6 @@ for (const [name, r] of Object.entries(RIDERS)) {
   });
   let json = Buffer.from(JSON.stringify(header)); json = Buffer.concat([json, Buffer.alloc((4 - (json.length % 4)) % 4, 32)]);
   const size32 = Buffer.alloc(4); size32.writeUInt32LE(json.length);
-  writeFileSync(`${OUT}/${name}.bin`, Buffer.concat([size32, json, ...chunks]));
+  writeFileSync(`${OUT}/${name}.bin`, gzipSync(Buffer.concat([size32, json, ...chunks]), { level: 9 }));
   console.log(name, parts.map((p) => `${p.name}:${p.I.length / 3}`).join(' '), (offset / 1e6).toFixed(1) + ' MB');
 }

@@ -1,8 +1,9 @@
 // Pretend people for the simulation: late eyes, on/off keys through the same ramp as the real controls, and mistakes.
 import type { Block, Course, Rail, Ramp } from "../src/sim/course";
 import type { Race } from "../src/sim/race";
-import type { Input, Skater } from "../src/sim/skater";
+import { REACH, type Input, type Skater } from "../src/sim/skater";
 import { clamp, rng, wrap } from "../src/sim/math";
+import { tooFast } from "../src/sim/rival";
 
 export interface Habit {
   /** Seconds between seeing and doing, and how much of that is made up for by thinking ahead. */
@@ -18,10 +19,13 @@ export const HABITS: Record<string, Habit> = {
   average: { late: 0.21, foresee: 0.7, shake: 0.06, dead: 0.08, timing: 0.07, sight: 1.9, miss: 0.04, tuck: 0.85, hop: 0.12, blind: false, ramps: 0.6, rails: 0.35, forks: 0.4, spins: 0.2, manual: 0.12, slide: false, boostAt: 0.35, boostUse: 1.5, shove: 0.8, clean: 0.15 },
   good: { late: 0.17, foresee: 0.9, shake: 0.025, dead: 0.05, timing: 0.035, sight: 2.5, miss: 0.01, tuck: 1, hop: 0.2, blind: false, ramps: 0.9, rails: 0.85, forks: 0.6, spins: 0.45, manual: 0.5, slide: true, boostAt: 0.15, boostUse: 20, shove: 1.5, clean: 0.6 },
 };
+/** Half-way between two others, to see that places follow skill all the way. */
+const between = (a: Habit, b: Habit): Habit => Object.fromEntries(Object.entries(a).map(([k, v]) => [k, typeof v === "number" ? (v + (b[k as keyof Habit] as number)) / 2 : v])) as unknown as Habit;
+HABITS.learner = between(HABITS.beginner, HABITS.average); HABITS.handy = between(HABITS.average, HABITS.good);
 /** Good, but here for the score and not for the place. */
 HABITS.showoff = { ...HABITS.good, hop: 1.2, manual: 0.8, spins: 0.7, rails: 1, ramps: 1 };
 export const ABUSE = ["left", "right", "mash", "jump", "grab", "tuck", "grabhop"] as const;
-export type Kind = "handsoff" | "beginner" | "average" | "good" | "showoff" | (typeof ABUSE)[number];
+export type Kind = "handsoff" | "beginner" | "learner" | "average" | "handy" | "good" | "showoff" | (typeof ABUSE)[number];
 
 interface Seen { route: number; s: number; lat: number; yaw: number; speed: number; mode: string; balance: number; air: number; vy: number; high: number; boost: number; manual: boolean }
 type Plan = { what: "hop" | "ramp" | "rail" | "gap"; at: number; hold: number; until: number; rail?: Rail; ramp?: Ramp; trick: "flip" | "grab" | "none"; trickAt: number; grabFor: number; dir: number; diry: number; spin: number };
@@ -30,18 +34,21 @@ export class Human {
   readonly input: Input = { x: 0, y: 0, jump: false, flip: false, grab: false, grind: false, boost: false, shoveL: false, shoveR: false };
   tries: { rail: Rail; t: number; got: boolean }[] = [];
   private seen: Seen[] = []; private r: () => number; private t = 0; private x = 0; private key = 0; private keyT = 0; private drift = 0; private lane = 0; private laneT = 0;
-  private plan: Plan | null = null; private rolled = new Map<object | string, number>(); private fork = -1; private boosting = false; private boostT = 0; private tucking = true; private tuckT = 0; private shoveT = 0; private manualFor = 0; private cleanAt = 0; private lastMode = "ground"; private mashT = 0; private leaveAt = 0;
+  private plan: Plan | null = null; private rolled = new Map<object | string, number>(); private fork = -1; private boosting = false; private boostT = 0; private tucking = true; private tuckT = 0; private shoveT = 0; private manualFor = 0; private cleaning = false; private cleanAt = 0; private landed = 0; private lastMode = "ground"; private mashT = 0; private leaveAt = 0;
   constructor(readonly me: Skater, readonly race: Race, readonly kind: Kind, seed: number, readonly only?: number) { this.r = rng(seed * 7919 + 13); this.lane = (this.r() - 0.5) * 3; }
   private bell() { return (this.r() + this.r() + this.r() - 1.5) * 1.155 * 1.73; }
   private roll(key: object | string) { let v = this.rolled.get(key); if (v === undefined) { v = this.r(); this.rolled.set(key, v); } return v; }
 
+  private on = 0;
   think(dt: number): Input {
     const { me, input: i, r } = this; this.t += dt; const H = HABITS[this.kind];
     i.jump = i.flip = i.grab = i.grind = i.boost = i.shoveL = i.shoveR = false; i.x = i.y = 0;
     if (this.kind === "handsoff") return i;
     if (!H) return this.abuse(dt);
-    const c: Course = me.course, spot = me.spots[me.route];
-    this.seen.push({ route: me.route, s: spot.s, lat: spot.lat, yaw: me.yaw, speed: me.speed, mode: me.mode, balance: me.balance, air: me.air, vy: me.vy, high: me.y - c.routes[me.route].height(spot.s), boost: me.boost, manual: me.manual });
+    // Over a gap the rider counts as being above the road below. People keep looking at the roof they jumped for.
+    const c: Course = me.course; if (me.route || me.mode !== "air" || !this.on || !c.gaps.some((g) => g.route === this.on && me.spots[this.on].s > g.from - 1 && me.spots[this.on].s < g.to + 2 && Math.abs(me.spots[this.on].lat) < 8)) this.on = me.route;
+    const spot = me.spots[this.on];
+    this.seen.push({ route: this.on, s: spot.s, lat: spot.lat, yaw: me.yaw, speed: me.speed, mode: me.mode, balance: me.balance, air: me.air, vy: me.vy, high: me.y - c.routes[this.on].height(spot.s), boost: me.boost, manual: me.manual });
     const n = Math.round(H.late / dt); if (this.seen.length > n + 2) this.seen.shift();
     const a = this.seen[0], b = this.seen[Math.min(1, this.seen.length - 1)], ahead = H.late * H.foresee;
     if (a.mode === "bail") { this.plan = null; this.fork = -1; this.x = 0; return i; }
@@ -51,7 +58,7 @@ export class Human {
     this.laneT -= dt; if (this.laneT <= 0) { this.laneT = 1.5 + r() * 3; const near = R.near(s + v); this.lane = (this.kind === "beginner" ? 0 : clamp(near.curve * 70, -1, 1) * near.half * 0.4) + (r() - 0.5) * near.half * 0.8; }
     let goal = a.route ? clamp(this.lane * 0.4, -1, 1) : this.lane;
 
-    if (a.route === 0) for (const f of c.forks) {
+    if (a.route) this.fork = -1; else for (const f of c.forks) {
       const go = this.only === undefined ? this.roll(f) < H.forks : this.only === f.route;
       if (go && s > f.from - 50 && s < f.from + 32) { const q = c.routes[f.route], t = q.near(Math.max(1, s - f.from + 16)); goal = R.locate(t.x, t.z, s + 14).lat; this.fork = f.route; } else if (this.fork === f.route) this.fork = -1;
       // Somebody who is not going that way keeps off the mouth when they can.
@@ -79,9 +86,10 @@ export class Human {
     if (a.mode === "ground") {
       this.tuckT -= dt; if (this.tuckT <= 0) { this.tuckT = 1 + r() * 2; this.tucking = r() < H.tuck; }
       i.y = this.tucking && curvy < 0.03 ? 1 : 0; if (H.slide && curvy > 0.03 && a.speed > 21 && Math.abs(off) > 0.18) i.y = -1; if (this.kind === "beginner" && Math.abs(off) > 0.45 && a.speed > 15) i.y = -1;
+      if (tooFast(me)) { i.y = -1; this.boosting = false; }
       if (this.manualFor > 0) { this.manualFor -= dt; if (curvy < 0.02 && Math.abs(goal - lat) < 2.2) { i.grab = true; const bal = a.balance; want = Math.abs(bal) > 0.16 ? -Math.sign(bal) : 0; i.y = 0; } else this.manualFor = 0; }
       this.boostT -= dt; if (this.boosting ? a.boost < 0.03 || curvy > 0.035 || this.boostT < 0 : a.boost > H.boostAt && curvy < (this.kind === "beginner" ? 0.05 : 0.022) && r() < H.boostUse * dt) { this.boosting = !this.boosting; this.boostT = this.kind === "beginner" ? 0.4 + r() : 4; } i.boost = this.boosting;
-      this.shoveT -= dt; if (this.shoveT <= 0) for (const o of this.race.skaters) if (o !== me && o.route === a.route && o.mode !== "bail" && Math.abs(o.spots[o.route].s - s) < 1.4 && Math.abs(o.spots[o.route].lat - lat) < 1.8 && r() < H.shove * dt * 3) { this.shoveT = 1; const right = o.spots[o.route].lat > lat === r() < 0.93; if (right) i.shoveR = true; else i.shoveL = true; }
+      this.shoveT -= dt; if (this.shoveT <= 0) for (const o of this.race.skaters) if (o !== me && o.route === a.route && o.mode !== "bail" && Math.hypot(o.spots[o.route].s - s, o.spots[o.route].lat - lat) < REACH && r() < H.shove * dt * 3) { this.shoveT = 1; const right = o.spots[o.route].lat > lat === r() < 0.93; if (right) i.shoveR = true; else i.shoveL = true; }
     }
     if (a.mode === "grind") { const bal = a.balance; want = Math.abs(bal) > 0.17 ? -Math.sign(bal) : 0; if (this.lastMode !== "grind") this.leaveAt = this.t + 0.7 + r() * 3; i.boost = a.boost > H.boostAt && this.kind !== "beginner"; if (this.kind === "good" && this.t > this.leaveAt - 0.25) { i.jump = this.t < this.leaveAt; if (!i.jump) { this.plan = { what: "hop", at: 0, hold: 0, until: this.t, trick: r() < 0.6 ? "flip" : "none", trickAt: 0.12, grabFor: 0, dir: 0, diry: 0, spin: 0 }; this.leaveAt = this.t + 9; } } }
 
@@ -95,11 +103,12 @@ export class Human {
         if (P.what === "rail") { if (live > 0.1) i.grind = true; if (i.grind && !this.tries.some((q) => q.rail === P.rail && this.t - q.t < 2)) this.tries.push({ rail: P.rail!, t: this.t, got: false }); }
         else if (P.trick === "flip" && live > P.trickAt && live < P.trickAt + 0.1 && (this.kind === "beginner" || land > 0.35)) { i.flip = true; want = P.dir; i.y = P.diry; }
         else if (P.trick === "grab" && live > 0.12 && live < P.grabFor && (this.kind === "beginner" || land > 0.22)) { i.grab = true; want = P.spin && (this.kind === "beginner" || land > 0.42) ? P.spin : live < 0.2 ? P.dir : 0; }
-        else if (this.cleanAt && land < 0.2 + this.cleanAt) { i.jump = true; }
+        else if (this.cleaning && land < 0.26 && land > -this.cleanAt) { i.jump = true; }
       } else if (live > 0.4) this.plan = null;
     }
     if (this.lastMode === "air" && me.mode === "ground") { if (r() < H.manual && !this.plan?.rail) this.manualFor = 0.8 + r() * 1.8; }
-    if (this.lastMode !== "air" && me.mode === "air") this.cleanAt = r() < H.clean ? Math.max(0.01, this.bell() * H.timing + 0.02) : 0;
+    // Letting go of the jump button at touchdown, early or late by as much as their timing is off.
+    if (this.lastMode !== "air" && me.mode === "air") { this.cleaning = r() < H.clean; this.cleanAt = this.bell() * H.timing; } if (this.lastMode === "air" && me.mode === "ground") this.landed = this.t; if (this.cleaning && me.mode === "ground" && this.t - this.landed < this.cleanAt) i.jump = true;
     this.lastMode = me.mode; for (const q of this.tries) if (me.rail === q.rail) q.got = true;
     this.x += (want - this.x) * Math.min(1, dt * (want ? 9 : 16)); i.x = Math.abs(this.x) < 0.02 ? 0 : this.x; if (i.flip) i.x = P?.dir ?? 0; return i;
   }
@@ -107,9 +116,10 @@ export class Human {
   private choose(a: Seen, s: number, lat: number, v: number, curvy: number, H: Habit, dt: number) {
     if (this.plan || this.fork > 0 || a.mode !== "ground") return; const c = this.me.course, r = this.r, late = this.bell() * H.timing;
     const make = (what: Plan["what"], wait: number, hold: number, more: Partial<Plan> = {}) => { const k = r(); this.plan = { what, at: this.t, hold, until: this.t + Math.max(0.05, wait + late), trick: r() < 0.6 ? "flip" : "grab", trickAt: H.blind ? r() * 0.55 : 0.08 + r() * 0.14, grabFor: H.blind ? 0.2 + r() * 0.7 : 2, dir: k < 0.25 ? -1 : k < 0.5 ? 1 : 0, diry: k > 0.85 ? 1 : 0, spin: r() < H.spins ? (r() < 0.5 ? -1 : 1) : 0, ...more }; };
-    if (a.route === 2) for (const g of c.gaps) if (s < g.from && s > g.from - v * 0.62) { make("gap", (g.from - 2.2 - s) / v, 0.4, { trick: H.blind ? "none" : "flip" }); return; }
+    for (const g of c.gaps) if (g.route === a.route && s < g.from && s > g.from - v * 0.62) { make("gap", (g.from - 2.2 - s) / v, 0.4, { trick: H.blind ? "none" : "flip" }); return; }
     for (const q of c.ramps) if (q.route === a.route && q.s > s && q.s - s < v * 1.2 && q.s - s > v * 0.7 && Math.abs(q.lat - lat) < 3 && !this.rolled.has(q) && this.roll(q) < H.ramps) { make("ramp", (q.s + q.len * 0.8 - s) / v, 0.4, { ramp: q }); return; }
-    for (const q of c.rails) if (q.route === a.route && !this.rolled.has(q)) {
+    // Nobody lines up for a rail on the far side of a gap.
+    for (const q of c.rails) if (q.route === a.route && !this.rolled.has(q) && !c.gaps.some((g) => g.route === a.route && g.from > s && g.from < q.s0)) {
       const long = q.s1 - q.s0 > 60, near = long ? s > q.s0 && s < q.s1 - 45 : q.s0 - s < v * 1.6 && q.s0 - s > v * 0.9; if (!near || Math.abs(q.lat - lat) > 6 || this.roll(q) > H.rails) continue;
       make("rail", long ? 1.3 : (q.s0 - s) / v - 0.12, 0.2, { rail: q }); return;
     }

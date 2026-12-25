@@ -1,0 +1,3 @@
+// node tools/quiet.mjs   How busy the graphics chip and the processor are with everything else, over three seconds. Below 15 % and 4 the times of ab.mjs and pace.mjs can be taken as they are.
+import { execSync } from 'node:child_process'; import { loadavg } from 'node:os';
+const s = []; for (let i = 0; i < 6; i++) { s.push(+(/"Device Utilization %"=(\d+)/.exec(execSync('ioreg -r -d 1 -w 0 -c IOAccelerator').toString())?.[1] ?? NaN)); await new Promise((r) => setTimeout(r, 500)); } console.log(`graphics ${Math.round(s.reduce((a, b) => a + b) / s.length)} % (${s.join(' ')}), load ${loadavg()[0].toFixed(1)}`);

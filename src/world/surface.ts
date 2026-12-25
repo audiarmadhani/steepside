@@ -1,61 +1,98 @@
-import { CanvasTexture, DataArrayTexture, LinearFilter, LinearMipmapLinearFilter, MeshStandardMaterial, NoColorSpace, RepeatWrapping, RGBAFormat, SRGBColorSpace, type Texture, UnsignedByteType, Vector4 } from "three";
+import { CanvasTexture, DataArrayTexture, LinearFilter, LinearMipmapLinearFilter, MeshStandardMaterial, NoColorSpace, RepeatWrapping, RGBAFormat, SRGBColorSpace, Texture, UnsignedByteType, Vector2, Vector3, Vector4, type WebGLRenderer } from "three";
 import { lit } from "../render/lit";
-import { LAYERS } from "./mesher";
+import { rng } from "../sim/math";
+import { ICE_GLSL, SNOW_GLSL } from "./frost";
+import { LAYERS, type Layer } from "./mesher";
+import type { Marks } from "./works";
 
-/** Metres one scan covers. */
-const SIZE = [3.2, 3, 2.6, 2.4, 2.6, 3.2, 4, 2.1, 2.2, 2.4, 2.2, 2.6, 3.4, 9, 3.2, 9];
-/** How far a scan gives up its own colour for the tint: painted walls fully, stone and brick partly. */
-const DYE = [0, 0, 0.3, 0.2, 1, 1, 1, 0.25, 0.25, 0.75, 0.15, 0.2, 0.6, 0, 0, 0];
+/** Metres one scan covers, and how far it gives up its own colour for the tint: painted walls fully, stone and brick partly. */
+const SIZE = [3.2, 3, 2.6, 2.4, 2.6, 3.2, 4, 2.1, 2.2, 2.4, 2.2, 2.6, 3.4, 9, 3.2, 9], DYE = [0, 0, 0.3, 0.2, 1, 1, 1, 0.25, 0.25, 0.75, 0.15, 0.2, 0.6, 0, 0, 0];
+/** What a course may change about one of the sixteen scans: the pair of pictures `public/tex/<file>_c.webp` and `_n.webp`, the metres they cover, and how far the tint takes over (0 to 1). */
+export interface Cover { file?: string; size?: number; dye?: number }
+export type Covers = Partial<Record<Layer, Cover>>;
+/** One of the 32 places on the sign sheet. Plain text gets the look that place has on Harbour Hill. */
+export type Sign = string | { text: string; back?: string; ink?: string; /** A CSS font, sized for a board of 512 by 128. */ font?: string; /** Paints the place itself, after the ground colour. */ draw?: (x: CanvasRenderingContext2D, w: number, h: number) => void };
 
 export const SIGNS = ["Morrow Bakery", "Tidewater Books", "Salt & Ember", "Nine Lanterns", "Copperline Records", "Juniper Tailors", "Low Tide Bar", "Fern & Vine", "Lantern Hotel", "Ferro Hardware", "Bluebell Laundry", "Quay St Pharmacy", "Pellucid Optics", "Kestrel Coffee", "The Long Step", "Old Hill Noodles", "Anchor & Twine", "Moth Cinema", "Seven Stairs", "Dry Dock Gym", "Paper Heron", "Gull & Sons", "Rainmaker", "Upstairs Dance", "STEEPSIDE", "HARBOUR", "FINISH", "START", "SLOW", "Stairs", "Rooftops", "Canal"];
-/** Column, row and whether it's lit, for a sign's place on the sheet. */
-export const signAt = (i: number): [number, number, number, number] => { const c = i % 4, r = Math.floor(i / 4); return [c / 4 + 0.002, 1 - (r + 1) / 8 + 0.004, (c + 1) / 4 - 0.002, 1 - r / 8 - 0.004]; };
+/** Corners of a sign's place on the sheet. 0 to 23 are shops, picked at random by the house builders; 24 is the game's name, 26 the finish, 27 the start. The rest is free. */
+export const signAt = (i: number): [number, number, number, number] => { const c = i % 4, r = Math.floor(i / 4); return [c / 4 + 0.002, 1 - (r + 1) / ROWS + 0.0027, (c + 1) / 4 - 0.002, 1 - r / ROWS - 0.0027]; };
+/** Rows of the sheet. The first eight are the 32 signs. Then come the names of the side ways, arrows, posters, and one big wall picture across two rows. */
+const ROWS = 12, part = (i: number, from: number, to: number): [number, number, number, number] => { const [u0, v0, u1, v1] = signAt(i), w = u1 - u0; return [u0 + w * from, v0, u0 + w * to, v1]; };
+/** The name of side way `i` (0 to 4), the arrow that goes with it, a board of chevrons (3 to 1) and one of ten posters (3 wide to 4 high). Arrows point right; swap the first and third number for left. */
+export const forkAt = (i: number) => signAt(32 + i), ARROW = part(37, 0.004, 0.246), CHEVRONS = part(37, 0.254, 0.996), posterAt = (i: number) => part(38 + (Math.floor(i / 5) % 2), (i % 5) * 0.1875 + 0.003, (i % 5) * 0.1875 + 0.1845);
+/** A stretch of the big wall picture, which is eight times as long as it is high. */
+export const muralAt = (from = 0, to = 1): [number, number, number, number] => [from, 0.0008, to, 2 / ROWS - 0.0008];
 
-async function sheet(suffix: string): Promise<{ data: Uint8Array; mean: number[][] }> {
-  const S = 1024, data = new Uint8Array(S * S * 4 * LAYERS.length), mean: number[][] = [];
-  await Promise.all(LAYERS.map(async (name, i) => {
-    const bmp = await createImageBitmap(await (await fetch(`${import.meta.env.BASE_URL}tex/${name}${suffix}.webp`)).blob(), { colorSpaceConversion: "none", imageOrientation: "flipY" });
-    const c = new OffscreenCanvas(S, S), x = c.getContext("2d", { willReadFrequently: true })!; x.drawImage(bmp, 0, 0, S, S); const px = x.getImageData(0, 0, S, S).data; data.set(px, i * S * S * 4);
-    const m = [0, 0, 0]; let n = 0; for (let k = 0; k < px.length; k += 4 * 97) { for (let j = 0; j < 3; j++) m[j] += (px[k + j] / 255) ** 2.2; n++; } mean[i] = m.map((v) => v / n); bmp.close();
-  }));
-  return { data, mean };
+/** Pictures straight from the files into one stack on the graphics chip. */
+async function sheet(renderer: WebGLRenderer, files: string[], suffix: string, colour: boolean, mean?: (i: number, b: ImageBitmap) => void): Promise<DataArrayTexture> {
+  const S = 1024, t = new DataArrayTexture(null, S, S, files.length); t.format = RGBAFormat; t.type = UnsignedByteType; t.colorSpace = colour ? SRGBColorSpace : NoColorSpace; t.wrapS = t.wrapT = RepeatWrapping; t.minFilter = LinearMipmapLinearFilter; t.magFilter = LinearFilter; t.generateMipmaps = true; t.anisotropy = 8; t.source.dataReady = false; t.needsUpdate = true;
+  const maps = await Promise.all(files.map(async (f) => createImageBitmap(await (await fetch(`${import.meta.env.BASE_URL}tex/${f}${suffix}.webp`)).blob(), { colorSpaceConversion: "none", imageOrientation: "flipY", resizeWidth: S, resizeHeight: S })));
+  maps.forEach((b, i) => { mean?.(i, b); t.mipmapsAutoUpdate = i === maps.length - 1; const one = new Texture(b); renderer.copyTextureToTexture(one, t, null, new Vector3(0, 0, i)); b.close(); }); return t;
 }
-function array(data: Uint8Array, colour: boolean): DataArrayTexture {
-  const t = new DataArrayTexture(data as Uint8Array<ArrayBuffer>, 1024, 1024, LAYERS.length); t.format = RGBAFormat; t.type = UnsignedByteType; t.colorSpace = colour ? SRGBColorSpace : NoColorSpace; t.wrapS = t.wrapT = RepeatWrapping; t.minFilter = LinearMipmapLinearFilter; t.magFilter = LinearFilter; t.generateMipmaps = true; t.anisotropy = 8; t.needsUpdate = true;
-  t.onUpdate = () => { (t.image as { data: unknown }).data = null; t.onUpdate = null; }; return t;
-}
-function signs(): Texture {
-  const c = document.createElement("canvas"); c.width = 2048; c.height = 1024; const x = c.getContext("2d")!;
-  const looks: [string, string, string][] = [["#1f2a2e", "#f0dfb8", "600 52px Georgia"], ["#7c2f25", "#f7e9cf", "700 50px 'Gill Sans', 'Trebuchet MS'"], ["#efe3c8", "#24333a", "700 48px 'Avenir Next Condensed', 'Arial Narrow'"], ["#24483f", "#f1e2b4", "italic 600 52px Georgia"], ["#c9892f", "#231a12", "800 50px 'Futura', 'Trebuchet MS'"], ["#2a3550", "#f3d9b0", "500 50px 'Didot', Georgia"]];
-  SIGNS.forEach((s, i) => {
-    const X = (i % 4) * 512, Y = Math.floor(i / 4) * 128, [bg, ink, font] = i >= 24 ? (i === 26 || i === 27 ? ["#14181c", "#ffd9a0", "800 84px 'Futura', 'Trebuchet MS'"] : ["#1d2a33", "#f6e7c6", "700 62px 'Futura', 'Trebuchet MS'"]) : looks[(i * 5) % looks.length];
-    x.fillStyle = bg; x.fillRect(X, Y, 512, 128); x.strokeStyle = ink; x.globalAlpha = 0.55; x.lineWidth = 3; x.strokeRect(X + 9, Y + 9, 494, 110); x.globalAlpha = 1; x.fillStyle = ink; x.font = font; x.textAlign = "center"; x.textBaseline = "middle"; x.fillText(s, X + 256, Y + 67, 450);
-  });
+/** How bright a picture is on average. Only needed for scans that aren't in MEAN. */
+function brightness(b: ImageBitmap) { const x = new OffscreenCanvas(b.width, b.height).getContext("2d", { willReadFrequently: true })!; x.drawImage(b, 0, 0); const p = x.getImageData(0, 0, b.width, b.height).data; let m = 0, n = 0; for (let k = 0; k < p.length; k += 4 * 97, n++) m += (p[k] / 255) ** 2.2 * 0.3 + (p[k + 1] / 255) ** 2.2 * 0.59 + (p[k + 2] / 255) ** 2.2 * 0.11; return m / n; }
+const MEAN = [0.074, 0.0095, 0.1909, 0.2098, 0.6494, 0.3631, 0.2615, 0.1595, 0.031, 0.0777, 0.1185, 0.1849, 0.2322, 0.1491, 0.1232, 0.0656];
+const LOOKS: [string, string, string][] = [["#1f2a2e", "#f0dfb8", "600 52px Georgia"], ["#7c2f25", "#f7e9cf", "700 50px 'Gill Sans', 'Trebuchet MS'"], ["#efe3c8", "#24333a", "700 48px 'Avenir Next Condensed', 'Arial Narrow'"], ["#24483f", "#f1e2b4", "italic 600 52px Georgia"], ["#c9892f", "#231a12", "800 50px 'Futura', 'Trebuchet MS'"], ["#2a3550", "#f3d9b0", "500 50px 'Didot', Georgia"]];
+/** Ground, letters and arrow of the signs before the side ways, by what they are made of. */
+const GUIDES = { steel: ["#1d3a40", "#f4e8c8", "#e6a52f"], neon: ["#08080d", "#ff7db0", "#6fe6ff"], wood: ["#5a3e27", "#f3e3bd", "#e6a52f"], tile: ["#ece6d6", "#1c3f63", "#c4572e"] } as const;
+function paintSigns(list: Sign[], marks: Marks, names: string[]): Texture {
+  const c = document.createElement("canvas"); c.width = 2048; c.height = ROWS * 128; const x = c.getContext("2d")!, cell = (i: number, f: () => void) => { x.save(); x.beginPath(); x.rect((i % 4) * 512, Math.floor(i / 4) * 128, 512, 128); x.clip(); x.translate((i % 4) * 512, Math.floor(i / 4) * 128); f(); x.restore(); };
+  for (let i = 0; i < 32; i++) {
+    const s = list[i] ?? SIGNS[i], own = typeof s === "string" ? { text: s } : s, [bg, ink, font] = i >= 24 ? (i === 26 || i === 27 ? ["#14181c", "#ffd9a0", "800 84px 'Futura', 'Trebuchet MS'"] : ["#1d2a33", "#f6e7c6", "700 62px 'Futura', 'Trebuchet MS'"]) : LOOKS[(i * 5) % LOOKS.length], pen = own.ink ?? ink;
+    cell(i, () => { x.fillStyle = own.back ?? bg; x.fillRect(0, 0, 512, 128);
+      if (own.draw) own.draw(x, 512, 128); else { x.strokeStyle = pen; x.globalAlpha = 0.55; x.lineWidth = 3; x.strokeRect(9, 9, 494, 110); x.globalAlpha = 1; x.fillStyle = pen; x.font = own.font ?? font; x.textAlign = "center"; x.textBaseline = "middle"; x.fillText(own.text, 256, 67, 450); } });
+  }
+  const look = marks.sign ?? "steel", [g0, g1, g2] = GUIDES[look], back = marks.back ?? g0, ink = marks.ink ?? g1, arrow = marks.arrow ?? g2, r = rng(12);
+  const board = (w: number) => { x.fillStyle = back; x.fillRect(0, 0, w, 128); x.globalAlpha = 0.16; x.fillStyle = "#000"; if (look === "wood") for (let y = 0; y < 128; y += 32) { x.fillRect(0, y, w, 3); for (let k = 0; k < 9; k++) x.fillRect(r() * w, y + 5 + r() * 24, 40 + r() * 90, 1.5); } if (look === "tile") { for (let y = 0; y <= 128; y += 16) x.fillRect(0, y, w, 1.5); for (let a = 0; a < w; a += 16) x.fillRect(a, 0, 1.5, 128); } x.globalAlpha = 1; if (look === "neon") { x.shadowBlur = 22; x.lineJoin = x.lineCap = "round"; } };
+  for (let i = 0; i < 5; i++) cell(32 + i, () => { board(512); x.font = marks.font ?? "800 88px 'Futura', 'Trebuchet MS'"; x.textAlign = "center"; x.textBaseline = "middle"; x.fillStyle = x.shadowColor = ink; for (let k = look === "neon" ? 2 : 1; k > 0; k--) x.fillText(names[i] ?? "", 256, 68, 480); });
+  cell(37, () => { x.save(); x.beginPath(); x.rect(0, 0, 128, 128); x.clip(); board(128); x.strokeStyle = x.shadowColor = arrow; x.lineWidth = look === "neon" ? 10 : 18; x.beginPath(); x.moveTo(20, 64); x.lineTo(104, 64); x.moveTo(66, 26); x.lineTo(106, 64); x.lineTo(66, 102); x.stroke(); x.restore();
+    const neon = look === "neon"; x.fillStyle = neon ? back : "#15161a"; x.fillRect(128, 0, 384, 128); x.fillStyle = x.shadowColor = neon ? arrow : `#${(marks.paint ?? 0xe3a22d).toString(16).padStart(6, "0")}`; x.shadowBlur = neon ? 14 : 0; for (let k = 0; k < 4; k++) { const a = 142 + k * 94; x.beginPath(); for (const [i, [u, v]] of [[0, 10], [44, 10], [84, 64], [44, 118], [0, 118], [40, 64]].entries()) i ? x.lineTo(a + u, v) : x.moveTo(a + u, v); x.fill(); } });
+  posters(x, cell); x.save(); x.translate(0, 1280); x.beginPath(); x.rect(0, 0, 2048, 256); x.clip(); (marks.mural ?? mural)(x, 2048, 256); x.restore();
   const t = new CanvasTexture(c); t.colorSpace = SRGBColorSpace; t.anisotropy = 8; return t;
 }
+/** Ten small bills for walls and lamp posts. */
+function posters(x: CanvasRenderingContext2D, cell: (i: number, f: () => void) => void) {
+  const T = ["Night Swim", "Brass Band", "Lost Cat", "Boat Fair", "Low Tide", "Chess Club", "Soup Day", "Roof Party", "Old Films", "Kite Week"], C = [["#d9c7a0", "#8c2f27"], ["#24483f", "#e9d9a8"], ["#e8dfc9", "#2a3550"], ["#c9892f", "#1f2a2e"], ["#2a4a5a", "#efd9b0"]];
+  for (const s of [0, 1]) cell(38 + s, () => { for (let k = 0; k < 5; k++) { const i = s * 5 + k, [bg, ink] = C[(i * 2 + s) % 5]; x.save(); x.translate(k * 96, 0); x.beginPath(); x.rect(0, 0, 96, 128); x.clip(); x.fillStyle = bg; x.fillRect(0, 0, 96, 128); x.fillStyle = ink; const m = i % 4; x.beginPath(); if (m === 0) { x.arc(48, 46, 28, 0, 7); x.fill(); x.fillStyle = bg; for (let y = 50; y < 76; y += 8) x.fillRect(16, y, 64, 3); } else if (m === 1) { for (let q = 0; q < 6; q++) x.fillRect(14 + q * 12, 20 + ((q * 17) % 23), 8, 56 - ((q * 17) % 23)); } else if (m === 2) { x.moveTo(48, 14); x.lineTo(80, 76); x.lineTo(16, 76); x.fill(); x.fillStyle = bg; x.fillRect(44, 40, 8, 36); } else { for (let q = 0; q < 3; q++) { x.beginPath(); x.arc(48, 46, 30 - q * 11, 0, 7); x.fillStyle = q % 2 ? bg : ink; x.fill(); } } x.fillStyle = ink; x.textAlign = "center"; x.font = "800 17px 'Futura', 'Trebuchet MS'"; x.fillText(T[i], 48, 100, 84); x.fillRect(16, 108, 64, 2); x.fillRect(26, 114, 44, 2); x.restore(); } });
+}
+/** The picture on the long wall unless a course brings its own: a shoal swimming down a stream past the hill and the moon. */
+function mural(x: CanvasRenderingContext2D, w: number, h: number) {
+  const r = rng(8), wave = (y: number, a: number, l: number, p: number, c: string) => { x.fillStyle = c; x.beginPath(); x.moveTo(0, h); for (let u = 0; u <= w; u += 16) x.lineTo(u, y + Math.sin((u / w) * 6.283 * l + p) * a); x.lineTo(w, h); x.fill(); };
+  x.fillStyle = "#d9b98a"; x.fillRect(0, 0, w, h); x.fillStyle = "#c9683f"; x.beginPath(); x.arc(w * 0.18, h * 0.62, 104, 0, 7); x.fill(); x.fillStyle = "#e8d3a6"; x.beginPath(); x.arc(w * 0.18, h * 0.62, 78, 0, 7); x.fill();
+  wave(120, 34, 3, 1, "#8a9a86"); wave(150, 26, 4, 4, "#4f7674"); for (let i = 0; i < 26; i++) { const u = w * (0.3 + 0.36 * r()), v = 116 + r() * 50, s = 14 + r() * 16; x.fillStyle = ["#b85c3c", "#e4d3ab", "#d29a3f", "#7d3b30"][i % 4]; x.fillRect(u, v - s, s, s * 1.5); x.fillStyle = "#2c3f45"; x.beginPath(); x.moveTo(u - 3, v - s); x.lineTo(u + s / 2, v - s * 1.7); x.lineTo(u + s + 3, v - s); x.fill(); } wave(178, 20, 5, 2, "#2f5a60"); wave(206, 13, 7, 5, "#21424b");
+  for (let i = 0; i < 30; i++) { const u = w * (0.42 + 0.56 * r()), v = 52 + r() * 170, s = (i < 3 ? 3.1 : 0.7 + r() * 1.1), a = -0.12 + Math.sin(u * 0.006) * 0.25; x.save(); x.translate(i < 3 ? w * (0.52 + i * 0.19) : u, i < 3 ? 118 + (i % 2) * 34 : v); x.rotate(a); x.scale(s, s); x.fillStyle = i < 3 ? ["#d8893a", "#ead9b2", "#c4573a"][i] : ["#e8d8b0", "#d29a3f", "#c4683f", "#9fb5a8"][i % 4]; x.beginPath(); x.moveTo(-30, 0); x.quadraticCurveTo(-4, -17, 24, -2); x.lineTo(40, -13); x.lineTo(35, 1); x.lineTo(41, 14); x.lineTo(24, 3); x.quadraticCurveTo(-4, 17, -30, 0); x.fill(); x.strokeStyle = "#1d343b"; x.lineWidth = 1.6; for (let k = 0; k < 4; k++) { x.beginPath(); x.arc(-14 + k * 9, 0, 7, -1, 1); x.stroke(); } x.fillStyle = "#1d343b"; x.beginPath(); x.arc(-21, -3, 2.2, 0, 7); x.fill(); x.restore(); }
+  x.strokeStyle = "#ead9b2"; x.lineWidth = 3; for (let i = 0; i < 40; i++) { const u = r() * w, v = 190 + r() * 60; x.globalAlpha = 0.5; x.beginPath(); x.moveTo(u, v); x.quadraticCurveTo(u + 30, v - 9, u + 60, v); x.stroke(); } x.globalAlpha = 1;
+}
 
-const list = (a: number[]) => a.map((v) => v.toFixed(3)).join(",");
-export interface Surface { uniforms: Record<string, { value: unknown }>; make(): MeshStandardMaterial }
-
-export async function loadSurface(): Promise<Surface> {
-  const [col, nrm] = await Promise.all([sheet("_c"), sheet("_n")]);
-  const means = col.mean.map((m) => (m[0] * 0.3 + m[1] * 0.59 + m[2] * 0.11).toFixed(4)).join(",");
-  const uniforms = { uCol: { value: array(col.data, true) }, uNrm: { value: array(nrm.data, false) }, uSigns: { value: signs() }, uMarket: { value: new Vector4() } };
-  const make = () => lit(new MeshStandardMaterial({ roughness: 0.8 }), {
+/** The one material nearly everything is made of. It stays from course to course; only the scans that differ are loaded again. */
+export class Surface {
+  readonly uniforms = { uCol: { value: null as Texture | null }, uNrm: { value: null as Texture | null }, uSigns: { value: null as Texture | null }, uSize: { value: SIZE }, uDye: { value: DYE }, uMean: { value: MEAN }, /** x: metres along the main road where the first string of bulbs hangs, for the light under them. */ uMarket: { value: new Vector4() }, /** The stretch of the main road that has a roof, which stays free of puddles. */ uRoof: { value: new Vector2(-1, -1) } };
+  private files = ""; private pool: MeshStandardMaterial[] = []; private used = 0;
+  /** `forks` are the names of the side ways, for the signs before them. */
+  async fit(renderer: WebGLRenderer, covers: Covers = {}, names: Sign[] = [], marks: Marks = {}, forks: string[] = []) {
+    const u = this.uniforms, files = LAYERS.map((n) => covers[n]?.file ?? n), key = files.join(); this.used = 0; u.uMarket.value.set(0, 0, 0, 0); u.uRoof.value.set(-1, -1); for (const m of this.pool) m.envMap = null;
+    if (this.files !== key) { this.files = key; u.uCol.value?.dispose(); u.uNrm.value?.dispose(); const mean = [...MEAN]; [u.uCol.value, u.uNrm.value] = await Promise.all([sheet(renderer, files, "_c", true, (i, b) => { if (files[i] !== LAYERS[i]) mean[i] = brightness(b); }), sheet(renderer, files, "_n", false)]); u.uMean.value = mean; }
+    u.uSize.value = SIZE.map((v, i) => covers[LAYERS[i]]?.size ?? v); u.uDye.value = DYE.map((v, i) => covers[LAYERS[i]]?.dye ?? v); u.uSigns.value?.dispose(); u.uSigns.value = paintSigns(names, marks, forks);
+  }
+  /** A copy of the material for one piece of the world, which has its own reflections. */
+  make(): MeshStandardMaterial { const m = (this.pool[this.used++] ??= material(this.uniforms)); m.userData.keep = true; return m; }
+}
+const material = (uniforms: Record<string, { value: unknown }>) => lit(new MeshStandardMaterial({ roughness: 0.8 }), {
     key: "city", mirror: true, uniforms,
     vertexHead: `attribute vec4 aTint; attribute vec4 aData; varying vec2 vM; varying vec4 vTint; flat varying vec4 vKind; varying vec3 vN;`,
     vertexBody: `vM = uv; vTint = vec4(aTint.rgb * aTint.rgb, aTint.a); vKind = aData; vN = objectNormal;
-      if (aData.y > 11.5) transformed += vec3(0.35, 0.0, 1.0) * sin(uTime * 2.1 + position.x * 0.9 + position.z * 0.7) * 0.05 * aData.z / 255.0;`,
-    head: /* glsl */ `varying vec2 vM; varying vec4 vTint; flat varying vec4 vKind; varying vec3 vN; uniform mediump sampler2DArray uCol, uNrm; uniform sampler2D uSigns; uniform vec4 uMarket;
-      const float SIZE[16] = float[16](${list(SIZE)}); const float DYE[16] = float[16](${list(DYE)}); const float MEAN[16] = float[16](${means});
+      if (abs(aData.y - 12.0) < 0.5) transformed += vec3(0.35, 0.0, 1.0) * sin(uTime * 2.1 + position.x * 0.9 + position.z * 0.7) * 0.05 * aData.z / 255.0;`,
+    head: /* glsl */ `varying vec2 vM; varying vec4 vTint; flat varying vec4 vKind; varying vec3 vN; uniform mediump sampler2DArray uCol, uNrm; uniform sampler2D uSigns; uniform vec4 uMarket; uniform vec2 uRoof;
+      uniform float uSize[16], uDye[16], uMean[16]; uniform vec3 uGrass, uFloor, uRock;
       float h1(float n) { return fract(sin(n * 127.1) * 43758.5453); } float h2(vec2 p) { vec3 q = fract(vec3(p.xyx) * 0.1031); q += dot(q, q.yzx + 33.33); return fract((q.x + q.y) * q.z); }
       float vn(vec2 p) { vec2 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f); return mix(mix(h2(i), h2(i + vec2(1, 0)), f.x), mix(h2(i + vec2(0, 1)), h2(i + vec2(1, 1)), f.x), f.y); }
       float fb(vec2 p) { return vn(p) * 0.52 + vn(p * 2.13 + 7.1) * 0.29 + vn(p * 4.37 + 3.7) * 0.19; }
+      ${SNOW_GLSL}${ICE_GLSL}
       mat2 gFrameT; vec3 gT, gB;
-      void grain(vec2 m, int l, float k, inout vec3 c, inout float rough, inout vec3 tilt) { vec3 at = vec3(m / SIZE[l], float(l)); c = texture(uCol, at).rgb; vec3 n = texture(uNrm, at).rgb; rough = n.b; tilt = (gT * (n.r * 2.0 - 1.0) + gB * (n.g * 2.0 - 1.0)) * k; }
-      vec3 dyed(vec3 c, vec3 tint, int l) { float g = dot(c, vec3(0.3, 0.59, 0.11)) / MEAN[l]; return mix(c * tint, tint * mix(1.0, g, 0.85), DYE[l]); }
+      void grain(vec2 m, int l, float k, inout vec3 c, inout float rough, inout vec3 tilt) { vec3 at = vec3(m / uSize[l], float(l)); c = texture(uCol, at).rgb; vec3 n = texture(uNrm, at).rgb; rough = n.b; tilt = (gT * (n.r * 2.0 - 1.0) + gB * (n.g * 2.0 - 1.0)) * k; }
+      vec3 dyed(vec3 c, vec3 tint, int l) { float g = dot(c, vec3(0.3, 0.59, 0.11)) / uMean[l]; return mix(c * tint, tint * mix(1.0, g, 0.85), uDye[l]); }
       /** A room behind the glass, found by following the eye's ray to its walls. */
-      vec3 room(vec2 uv, vec2 size, vec3 n, float id, float lit, float shop) {
+      vec3 room(vec2 uv, vec2 size, vec3 n, float id, float lit, float shop, float fit) {
         vec3 v = normalize(gWorld - cameraPosition), r = normalize(cross(vec3(0.0, 1.0, 0.0), n)), d = vec3(dot(v, r), v.y, max(dot(v, -n), 0.02)); vec3 box = vec3(size.x + 0.7, size.y + 0.75, shop > 0.5 ? 5.0 : 3.6), p = vec3(uv * size + vec2(0.35, shop > 0.5 ? 0.1 : 0.55), 0.0);
         vec3 t = vec3((d.x > 0.0 ? box.x - p.x : -p.x) / (abs(d.x) < 1e-3 ? (d.x < 0.0 ? -1e-3 : 1e-3) : d.x), (d.y > 0.0 ? box.y - p.y : -p.y) / (abs(d.y) < 1e-3 ? (d.y < 0.0 ? -1e-3 : 1e-3) : d.y), (box.z - p.z) / d.z); float k = min(t.x, min(t.y, t.z)); vec3 q = p + d * k;
         vec3 paint = mix(vec3(0.55, 0.42, 0.3), mix(vec3(0.3, 0.42, 0.42), vec3(0.6, 0.55, 0.45), h1(id + 3.0)), h1(id + 1.0)), c = paint;
@@ -63,76 +100,119 @@ export async function loadSurface(): Promise<Surface> {
           else if (shop > 0.5) { vec2 g = vec2(fract(f.x * 3.0) - 0.5, q.y - 1.75); c *= 0.75; if (q.y < 1.05) c = vec3(0.17, 0.1, 0.07) * (q.y > 0.98 ? 1.8 : 0.8 + 0.3 * step(0.08, fract(f.x * 14.0))); else if (abs(g.x) < 0.2 && abs(g.y) < 0.36) c = abs(g.x) < 0.17 && abs(g.y) < 0.31 ? mix(vec3(0.5, 0.3, 0.2), vec3(0.2, 0.33, 0.36), h1(id + floor(f.x * 3.0))) : vec3(0.08, 0.06, 0.05); }
           else { vec2 e = abs(f - vec2(0.3 + 0.4 * h1(id + 5.0), 0.58)); if (e.x < 0.13 && e.y < 0.12) c = e.x < 0.11 && e.y < 0.095 ? mix(vec3(0.7, 0.5, 0.3), vec3(0.2, 0.35, 0.45), h1(id + 6.0)) : vec3(0.1, 0.07, 0.05); if (f.y < 0.055) c *= 0.5; } if (!far) c *= 0.8; }
         else c = d.y > 0.0 ? vec3(0.75) : vec3(0.22, 0.13, 0.08);
+        if (shop > 0.5 && fit > 0.5 && k != t.y) { bool far = k == t.z; float w = far ? q.x : q.z; vec2 g; c = paint; // What hangs on the walls of each trade.
+          if (fit < 1.5) { g = vec2(fract(w * 0.8) - 0.5, q.y - 1.95); c = q.y < 1.3 ? mix(vec3(0.42, 0.52, 0.48), vec3(0.6, 0.62, 0.56), step(0.06, fract(w * 6.0)) * step(0.06, fract(q.y * 6.0))) : paint; if (far && abs(g.x) < 0.42 && abs(g.y) < 0.34) c = abs(g.x) > 0.39 || abs(g.y) > 0.31 ? vec3(0.3, 0.18, 0.1) : vec3(0.05, 0.06, 0.055) + 0.5 * step(0.62, fract(g.y * 9.0)) * step(h1(floor(g.y * 9.0) + id) * 0.5, 0.36 - abs(g.x)); }
+          else if (fit < 2.5) { c = q.y < 0.18 ? vec3(0.1) : q.y < 2.2 && far ? mix(vec3(0.24, 0.29, 0.31), vec3(0.46, 0.53, 0.55), smoothstep(-0.4, 0.5, sin(w * 1.7 + q.y * 0.9))) * step(0.02, abs(fract(w * 0.55) - 0.5)) : vec3(0.5, 0.49, 0.45); }
+          else if (fit < 3.5) { float fold = 0.55 + 0.45 * sin(w * 17.0 + sin(w * 5.0)); c = vec3(0.5, 0.06, 0.05) * fold; g = vec2(fract(w * 0.62) - 0.5, q.y - 1.5); if (!far) c = abs(g.x) < 0.24 && abs(g.y) < 0.55 ? (abs(g.x) > 0.21 || abs(g.y) > 0.51 ? vec3(1.5, 1.0, 0.4) : mix(vec3(0.2, 0.33, 0.36), vec3(0.62, 0.36, 0.16), step(0.1 * sin(w * 9.0), g.y))) : vec3(0.2, 0.05, 0.05); if (q.y > 2.5) c = vec3(0.6, 0.42, 0.18); }
+          else if (fit < 4.5) { g = vec2(w * 3.2, (q.y - 1.1) * 3.0); vec2 i = floor(g), e = fract(g) - 0.5; float s = h2(i + id); c = vec3(0.45, 0.33, 0.2) * (0.9 + 0.1 * step(0.1, fract(w * 12.0))); if (q.y > 1.1 && q.y < 2.4 && s > 0.2 && (s < 0.45 ? (abs(e.x) < 0.045 && abs(e.y) < 0.42) || (e.y > 0.26 && e.y < 0.42 && e.x > -0.12 && e.x < 0.24) : s < 0.65 ? (abs(e.x) < 0.05 && abs(e.y) < 0.36) || length(e - vec2(0.0, 0.32)) < 0.11 : s < 0.85 ? e.y > -0.3 && e.y < 0.4 && abs(e.x + 0.02) < 0.05 + (e.y + 0.3) * 0.36 : abs(length(e) - 0.27) < 0.12)) c = s > 0.85 ? vec3(0.5, 0.2, 0.08) : s > 0.65 ? vec3(0.3, 0.31, 0.32) : vec3(0.09, 0.085, 0.08); }
+          else { c = vec3(0.56, 0.52, 0.45); if (q.y < 0.14) c = vec3(0.2, 0.14, 0.1); } if (!far) c *= 0.8; }
         // One layer of things standing in the room.
-        float z = box.z * 0.45, a = z / d.z; if (a < k) { vec3 m = p + d * a; vec2 g = vec2(m.x, m.y); float w = h1(id + 7.0) * (box.x - 1.0) + 0.5; if (abs(g.x - w) < 0.45 && g.y < 0.8 && (g.y > 0.7 || abs(abs(g.x - w) - 0.4) < 0.04)) c = vec3(0.1, 0.06, 0.04); if (length((g - vec2(w + 0.25, 1.02)) * vec2(1.0, 1.2)) < 0.17) c = lit > 0.5 ? vec3(5.0, 3.0, 1.4) : vec3(0.3); }
-        if (shop > 0.5) { // Goods on show just behind the glass.
+        float z = box.z * 0.45, a = z / d.z; if (a < k && fit > 0.5) { vec3 m = p + d * a; vec2 g; float w = fract(m.x * 0.9 + id * 0.13), n1 = floor(m.x * 0.9 + id * 0.13); bool on = false; vec3 wall = c;
+          if (fit < 1.5) { if (m.y < 1.02) { on = true; c = m.y > 0.95 ? vec3(0.62, 0.45, 0.28) : vec3(0.26, 0.13, 0.07) * (0.7 + 0.3 * step(0.06, fract(m.x * 5.0))); } else if (m.y < 1.02 + 0.32 * h1(floor(m.x * 5.0) + id) && abs(fract(m.x * 5.0) - 0.5) < 0.24) { on = true; c = mix(vec3(0.75, 0.7, 0.6), vec3(0.62, 0.24, 0.12), step(0.6, h1(floor(m.x * 5.0) + id + 2.0))); } g = vec2(w - 0.5, m.y - 2.15); if (length(g * vec2(1.1, 1.3)) < 0.15) { on = true; c = lit > 0.5 ? vec3(6.0, 3.6, 1.6) : vec3(0.3); } }
+          else if (fit < 2.5) { g = vec2(w - 0.5, m.y); if (h1(n1 + id) > 0.45) { on = g.y > 0.75 && g.y < 1.95 && abs(g.x) < 0.17 || (g.y >= 1.95 && abs(g.x) < 0.015); c = g.y > 1.6 && g.y < 1.7 ? vec3(0.7) : vec3(0.42, 0.08, 0.05); } else { on = abs(g.y - 1.1) < 0.02 || (length(vec2(abs(g.x) - 0.36, g.y - 1.1) * vec2(3.0, 1.0)) < 0.24) || (g.y < 1.1 && abs(abs(g.x) - 0.2) < 0.025) || (abs(g.y - 0.5) < 0.05 && abs(g.x) < 0.3); c = vec3(0.05, 0.05, 0.055); } }
+          else if (fit < 3.5) { on = m.y < 0.95 && (abs(w - 0.5) < 0.02 || (m.y > 0.9 && abs(w - 0.5) < 0.05)); c = vec3(0.8, 0.55, 0.22); float sag = 0.62 + 1.1 * (w - 0.5) * (w - 0.5) * 0.9; g = vec2(fract(w + 0.5) - 0.5, 0.0); if (abs(m.y - 0.6 - 0.9 * g.x * g.x) < 0.03) { on = true; c = vec3(0.4, 0.05, 0.05); } }
+          else if (fit < 4.5) { on = m.y < 0.9 && (m.y > 0.8 || abs(w - 0.5) > 0.42); c = vec3(0.34, 0.22, 0.12); if (m.y >= 0.9 && m.y < 0.92 + 0.3 * h1(n1 + 3.0) && abs(w - 0.5) < 0.12 + 0.2 * h1(n1 + 5.0)) { on = true; c = mix(vec3(0.12, 0.25, 0.28), vec3(0.6, 0.42, 0.14), h1(n1 + 9.0)); } g = vec2(w - 0.5, m.y - 2.1); if (abs(g.y) < 0.04 && abs(g.x) < 0.4) { on = true; c = lit > 0.5 ? vec3(4.5, 4.0, 3.0) : vec3(0.3); } }
+          else { float h = floor(m.x * 7.0), s = h1(h + id * 3.0); on = abs(m.y - 1.62) < 0.02 || (m.y < 1.58 && m.y > 0.35 + 0.55 * h1(h + 4.0) && s > 0.12 && abs(fract(m.x * 7.0) - 0.5) < 0.47); c = m.y > 1.59 ? vec3(0.1) : mix(mix(vec3(0.5, 0.17, 0.1), vec3(0.14, 0.24, 0.3), h1(h + 7.0)), vec3(0.66, 0.6, 0.48), step(0.55, s)) * (0.75 + 0.25 * sin(m.x * 60.0)); }
+          if (on) q = m; else c = wall; }
+        else if (a < k) { vec3 m = p + d * a; vec2 g = vec2(m.x, m.y); float w = h1(id + 7.0) * (box.x - 1.0) + 0.5; if (abs(g.x - w) < 0.45 && g.y < 0.8 && (g.y > 0.7 || abs(abs(g.x - w) - 0.4) < 0.04)) c = vec3(0.1, 0.06, 0.04); if (length((g - vec2(w + 0.25, 1.02)) * vec2(1.0, 1.2)) < 0.17) c = lit > 0.5 ? vec3(5.0, 3.0, 1.4) : vec3(0.3); }
+        if (shop > 0.5 && fit < 0.5) { // Goods on show just behind the glass.
           float near = 0.45 / d.z; if (near < k) { vec3 m = p + d * near; float i = floor(m.x * 2.4), e = abs(fract(m.x * 2.4) - 0.5), s = h1(i + id * 3.0); if (m.y < 0.12 || (s > 0.3 && m.y < 0.2 + 0.62 * h1(i + id) && e < 0.22 + 0.16 * s - 0.1 * m.y)) { q = m; c = m.y < 0.12 ? vec3(0.24, 0.15, 0.09) : mix(vec3(0.5, 0.18, 0.12), mix(vec3(0.16, 0.3, 0.33), vec3(0.72, 0.6, 0.42), h1(i + id + 4.0)), h1(i + id + 8.0)); } } }
         vec3 lamp = vec3(box.x * 0.5, box.y - 0.35, box.z * 0.45); float fall = 1.0 / (0.6 + dot(q - lamp, q - lamp) * 0.32); vec3 warm = mix(vec3(1.0, 0.62, 0.3), vec3(1.0, 0.8, 0.56), h1(id + 2.0));
         return c * (lit > 0.5 ? warm * fall * (shop > 0.5 ? 2.5 : 2.1) : vec3(0.05, 0.06, 0.075) * (0.35 + 1.2 * exp(-q.z * 0.9)));
       }`,
     surface: /* glsl */ `
-      int kind = int(vKind.y + 0.5), lay = int(vKind.x + 0.5); vec2 m = vM; vec3 N = normalize(vN), tint = vTint.rgb, c = vec3(0.5), tilt = vec3(0.0); float rough = 0.8, dist = length(vViewPosition), up = N.y; vec2 foot = abs(dFdx(m)) + abs(dFdy(m));
+      int kind = int(vKind.y + 0.5), lay = int(vKind.x + 0.5); bool dry = lay > 15; if (dry) lay -= 16; float wet = dry ? 0.0 : max(uWet, kind == 0 ? vKind.z / 255.0 : 0.0), flood = smoothstep(0.35, 1.0, wet); vec2 m = vM; vec3 N = normalize(vN), tint = vTint.rgb, c = vec3(0.5), tilt = vec3(0.0); float rough = 0.8, dist = length(vViewPosition), up = N.y; vec2 foot = abs(dFdx(m)) + abs(dFdy(m));
       { vec3 q0 = dFdx(gWorld), q1 = dFdy(gWorld); vec2 s0 = dFdx(m), s1 = dFdy(m); vec3 a = cross(q1, N), b = cross(N, q0); gT = a * s0.x + b * s1.x; gB = a * s0.y + b * s1.y; float det = max(dot(gT, gT), dot(gB, gB)), k = det < 1e-14 ? 0.0 : inversesqrt(det); gT *= k; gB *= k; }
       float big = fb(gWorld.xz * 0.045 + gWorld.y * 0.03);
       if (kind == 2) {
-        float id = vKind.z + floor(tint.b * 97.0), lit = mod(vKind.w, 2.0), shop = step(1.5, vKind.w); vec2 size = tint.rg * 10.0; vec3 v = normalize(gWorld - cameraPosition);
-        vec3 inside = dist < 90.0 ? room(m, size, N, id, lit, shop) : (lit > 0.5 ? vec3(0.62, 0.36, 0.17) : vec3(0.02, 0.024, 0.03));
+        float id = vKind.z + floor(tint.b * 97.0), lit = mod(vKind.w, 2.0), shop = step(1.5, mod(vKind.w, 4.0)), fit = floor(vKind.w * 0.25); vec2 size = tint.rg * 10.0; vec3 v = normalize(gWorld - cameraPosition);
+        vec3 inside = dist < 90.0 ? room(m, size, N, id, lit, shop, fit) : (lit > 0.5 ? vec3(0.62, 0.36, 0.17) : vec3(0.02, 0.024, 0.03));
         if (shop < 0.5) { float drape = h1(id + 11.0) * 0.36, edge = min(m.x, 1.0 - m.x), fold = 0.75 + 0.25 * sin(m.x * size.x * 34.0); vec3 cloth = mix(vec3(0.7, 0.62, 0.5), vec3(0.45, 0.2, 0.16), step(0.7, h1(id + 12.0))) * fold * (lit > 0.5 ? vec3(0.55, 0.36, 0.2) : vec3(0.05)); if (h1(id + 13.0) > 0.35) inside = mix(cloth, inside, smoothstep(drape - 0.01, drape + 0.01, edge)); else { float b = step(1.0 - h1(id + 14.0) * 0.8, m.y); inside = mix(inside, cloth * (0.6 + 0.5 * step(0.3, fract(m.y * size.y * 16.0))), b); } }
-        float f = pow(1.0 - clamp(dot(-v, N), 0.0, 1.0), 5.0); gGlow += inside * (1.0 - f) * 0.9; c = vec3(0.07); gMetal = 1.0; float drops = smoothstep(0.62, 0.7, vn(gWorld.xz * 60.0 + gWorld.y * vec2(47.0, 31.0))) * smoothstep(14.0, 4.0, dist); rough = 0.1 + 0.035 * drops; tilt = (gT * (vn(m * 2.0 + id) - 0.5) + gB * (vn(m * 2.0 + id + 9.0) - 0.5)) * 0.035;
-      } else if (kind == 3) { c = tint; gGlow += tint * vKind.z * 0.1; rough = 0.4; }
-      else if (kind == 8) { vec4 s = texture2D(uSigns, m); c = s.rgb * 0.8; gGlow += s.rgb * s.rgb * vKind.z * 0.012; rough = 0.35; }
+        if (fit == 5.0) { float rib = fract(m.y * size.y * 11.0); c = mix(vec3(0.3, 0.34, 0.33), vec3(0.4, 0.3, 0.22), step(0.6, h1(id + 2.0))) * (0.75 + 0.25 * vn(gWorld.xz * 3.0 + gWorld.y * 2.0)) * (rib < 0.12 ? 0.45 : 1.0); if (m.y < 0.05) c *= 0.5; gMetal = 0.35; rough = 0.5; tilt = vec3(0.0, (rib - 0.5) * 0.5, 0.0); }
+        else { float f = pow(1.0 - clamp(dot(-v, N), 0.0, 1.0), 5.0); gGlow += inside * (1.0 - f) * 0.9 * (lit > 0.5 ? uNight.w : 1.0); c = vec3(0.07); gMetal = 1.0; float drops = smoothstep(0.62, 0.7, vn(gWorld.xz * 60.0 + gWorld.y * vec2(47.0, 31.0))) * smoothstep(14.0, 4.0, dist); rough = 0.1 + 0.035 * drops; tilt = (gT * (vn(m * 2.0 + id) - 0.5) + gB * (vn(m * 2.0 + id + 9.0) - 0.5)) * 0.035; }
+      } else if (kind == 3) { c = tint; gGlow += tint * vKind.z * 0.1 * uNight.x; rough = 0.4; }
+      else if (kind == 8) { vec4 s = texture2D(uSigns, m); c = s.rgb * 0.8; gGlow += s.rgb * s.rgb * vKind.z * 0.012 * uNight.y; rough = 0.35; }
       else if (kind == 1) {
         float lat = m.x, s = m.y, half_ = vKind.z / 20.0, a = abs(lat), style = vKind.w; vec3 c2; float r2; vec3 t2;
         grain(gWorld.xz, lay, 0.75, c, rough, tilt); grain(gWorld.xz * 0.37 + 4.0, 1, 0.5, c2, r2, t2); c = mix(c, c2, 0.35) * 0.95; tilt += t2 * 0.3;
         // Repairs, sealed cracks and the lanes where tyres run.
-        float patch_ = smoothstep(0.6, 0.605, vn(vec2(lat * 0.33, s * 0.11) + 31.0)); c *= mix(1.0, 0.66, patch_); float crack = smoothstep(0.012, 0.004, abs(fb(vec2(lat * 0.5, s * 0.22)) - 0.5)) * step(0.45, vn(gWorld.xz * 0.05)); c *= 1.0 - crack * 0.7;
+        float patch_ = smoothstep(0.6, 0.605, vn(vec2(lat * 0.33, s * 0.11) + 31.0)); c *= mix(1.0, 0.66, patch_); float crack = smoothstep(0.012, 0.004, abs(fb(vec2(lat * 0.5, s * 0.22)) - 0.5)) * step(0.45, vn(gWorld.xz * 0.05)); c *= 1.0 - crack * 0.7 * step(style, 3.5);
         float tyre = smoothstep(0.55, 0.0, abs(abs(a - half_ * 0.42) - 0.75)); c *= 1.0 - tyre * 0.16;
         float worn = smoothstep(0.28, 0.6, fb(gWorld.xz * 2.7)) * (1.0 - 0.5 * tyre), line = 0.0;
         if (style < 1.5) { line = step(abs(a - 0.11), 0.045) * step(style < 0.5 ? fract(s / 9.0) : 0.0, 0.62); line = max(line, step(abs(a - half_ + 0.32), 0.055)); }
         else if (style < 2.5) line = max(step(fract(lat / 1.15), 0.52) * step(abs(min(s, 15.0 - s) - 1.7), 1.3) * step(a, half_), step(fract(s / 1.15), 0.52) * step(abs(a - half_ - 2.0), 1.3) * step(abs(s - 7.5), 4.4));
-        vec3 ink = style < 1.5 && a < 0.4 ? vec3(0.75, 0.5, 0.16) : vec3(0.72, 0.7, 0.64); float paint = line * worn; c = mix(c, ink, paint * 0.88); tilt *= 1.0 - paint * 0.5;
-        float hole = length(vec2(lat - half_ * 0.42, mod(s, 41.0) - 20.0)); if (hole < 0.36 && style < 1.5) { vec2 g = abs(fract(vec2(lat, s) * 9.0) - 0.5); c = vec3(0.09) * (hole > 0.32 ? 0.3 : 0.7 + 0.8 * step(0.24, max(g.x, g.y))); gMetal = 0.9; rough = 0.38; tilt = vec3(0.0); }
+        vec3 ink = style < 1.5 && a < 0.4 && uSnow.y == 0.0 ? vec3(0.75, 0.5, 0.16) : vec3(0.72, 0.7, 0.64); float paint = line * worn; c = mix(c, ink, paint * 0.88); tilt *= 1.0 - paint * 0.5;
+        float hole = length(vec2(lat - half_ * 0.42, mod(s, 41.0) - 20.0)); if (hole < 0.36 && style < 1.5 && uSnow.y == 0.0) { vec2 g = abs(fract(vec2(lat, s) * 9.0) - 0.5); c = vec3(0.09) * (hole > 0.32 ? 0.3 : 0.7 + 0.8 * step(0.24, max(g.x, g.y))); gMetal = 0.9; rough = 0.38; tilt = vec3(0.0); }
+        if (uSnow.y > 0.0) c = mix(c, vec3(0.2, 0.205, 0.215), 0.28 + 0.3 * smoothstep(0.35, 0.65, fb(vec2(lat * 0.8, s * 0.07) + 9.0))); // salt
         // Water stands in dips and along the kerb, and everything else is damp.
-        float dip = fb(gWorld.xz * 0.21) + 0.12 * vn(gWorld.xz * 1.7) + 0.24 * smoothstep(1.5, 0.1, half_ - a) * step(0.5, style) + 0.05 * tyre, pool = smoothstep(0.64, 0.69, dip), damp = smoothstep(0.25, 0.6, dip);
-        c *= mix(0.72, 0.42, damp); rough = mix(mix(rough * 0.66, 0.31, damp), 0.02, pool); tilt *= mix(mix(0.8, 0.42, damp), 0.0, pool); gMirror = mix(0.74, 1.0, pool); gCalm = 0.92 * (1.0 - pool); c *= 1.0 + 1.3 * vTint.a;
-        vec2 rip = gWorld.xz * 3.1 + uTime * vec2(0.5, 0.35); tilt += vec3(vn(rip) - 0.5, 0.0, vn(rip + 19.0) - 0.5) * 0.018 * pool;
+        float under = smoothstep(uRoof.x + 3.0, uRoof.x + 12.0, s) * smoothstep(uRoof.y - 3.0, uRoof.y - 12.0, s), dip = fb(gWorld.xz * 0.21) + 0.12 * vn(gWorld.xz * 1.7) + 0.24 * smoothstep(1.5, 0.1, half_ - a) * step(0.5, style) + 0.05 * tyre + 0.05 * step(3.5, style), pool = smoothstep(0.64, 0.69, dip) * flood * (1.0 - under), damp = smoothstep(0.25, 0.6, dip) * (1.0 - 0.75 * under); wet *= 1.0 - 0.55 * under;
+        c *= mix(1.0, mix(0.72, 0.42, damp), wet); rough = mix(rough, mix(mix(rough * 0.66, 0.31, damp), 0.02, pool), wet); tilt *= mix(1.0, mix(mix(0.8, 0.42, damp), 0.0, pool), wet); gMirror = mix(0.74, 1.0, pool) * wet; gCalm = 0.92 * (1.0 - pool); c *= 1.0 + 1.3 * vTint.a;
+        vec2 rip = gWorld.xz * 3.1 + uTime * vec2(0.5, 0.35); tilt += vec3(vn(rip) - 0.5, 0.0, vn(rip + 19.0) - 0.5) * 0.018 * pool / (1.0 + 0.16 * length(vViewPosition));
       } else if (kind == 6) {
         // Walls with painted-on windows. Party walls (the last number is 1) have only a few, and 2 has none.
-        grain(m, lay, 0.7, c, rough, tilt); c = dyed(c, tint, lay); vec2 cell = vec2(2.7, 3.1), g = m / cell, i = floor(g), e = fract(g); float seed = vKind.z, party = step(0.5, vKind.w), wide = mix(0.19 + 0.08 * h1(seed), 0.17, party), some = vKind.w > 1.5 ? 0.0 : mix(1.0, step(0.42, h1(seed + i.x * 3.1)) * step(0.2, h2(i + seed)), party);
+        grain(m, lay, 0.7, c, rough, tilt); c = dyed(c, tint, lay); vec2 cell = vec2(2.7, 3.1), g = m / cell, i = floor(g), e = fract(g); float seed = vKind.z, party = step(0.5, vKind.w), wide = mix(0.19 + 0.08 * h1(seed), 0.17, party), some = vKind.w > 1.5 ? 0.0 : mix(1.0, step(0.27, h1(seed + i.x * 3.1)) * step(0.16, h2(i + seed)), party);
         vec2 w = abs(e - vec2(0.5, 0.52)) - vec2(wide, 0.29); float wall_ = step(0.5, m.y) * step(abs(up), 0.3) * some, in_ = step(max(w.x, w.y), 0.0) * wall_, rim = step(max(w.x - 0.045, w.y - 0.04), 0.0) * wall_ - in_;
         c *= 0.8 + 0.38 * big; float streak = fb(vec2(m.x * 2.6, m.y * 0.16 + big * 4.0)); c *= 1.0 - 0.17 * smoothstep(0.42, 0.85, streak); c *= mix(0.55, 1.0, smoothstep(0.0, 1.5, m.y + 0.8 * (vn(m * 1.7) - 0.5)));
         if (party > 0.5) { float h = m.y - 3.1; c = mix(c, c * 1.25 + 0.03, step(abs(h), 0.11)); c *= 1.0 - 0.4 * smoothstep(-0.3, -0.11, h) * step(h, -0.11); }
         c = mix(c, c * 1.35 + 0.05, rim * 0.7); c *= 1.0 - 0.35 * rim * step(e.y, 0.225); float id = h2(i + seed * 7.0);
         if (in_ > 0.5) { float bar = max(step(abs(e.y - 0.54), 0.012), max(step(-0.022, w.x), step(-0.016, w.y))), shade = smoothstep(0.0, -0.05, w.y) * smoothstep(0.0, -0.05, w.x), blind = step(1.0 - 0.7 * h1(id * 31.0), (e.y - 0.23) / 0.58);
-          c = mix(vec3(0.07), tint * 0.7 + 0.12, bar); gMetal = 1.0 - bar; rough = 0.08; tilt = vec3(0.0); gGlow += mix(vec3(1.0, 0.56, 0.25), vec3(0.95, 0.66, 0.4), h1(id * 77.0)) * step(0.74, id) * (0.25 + 0.6 * h1(id * 50.0)) * (0.35 + 0.65 * shade) * (1.0 - 0.45 * blind) * (1.0 - bar); }
+          c = mix(vec3(0.07), tint * 0.7 + 0.12, bar); gMetal = 1.0 - bar; rough = 0.08; tilt = vec3(0.0); gGlow += mix(vec3(1.0, 0.56, 0.25), vec3(0.95, 0.66, 0.4), h1(id * 77.0)) * step(1.0 - 0.26 * uNight.z, id) * uNight.w * (0.25 + 0.6 * h1(id * 50.0)) * (0.35 + 0.65 * shade) * (1.0 - 0.45 * blind) * (1.0 - bar); }
       } else if (kind == 13) { // An old advertisement, painted straight on the wall and half washed off.
-        vec2 q = vec2(dot(gWorld.xz, vec2(N.z, -N.x)), gWorld.y); grain(q, lay, 0.7, c, rough, tilt); c = dyed(c, tint, lay); vec3 s = texture2D(uSigns, m).rgb; float left_ = smoothstep(0.3, 0.62, fb(q * 0.8 + vKind.z)) * 0.35 + 0.4 * smoothstep(0.35, 0.5, vn(q * vec2(5.0, 1.1))); c = mix(c, s * (0.6 + 0.5 * dot(c, vec3(0.33)) / max(dot(tint, vec3(0.33)), 0.05)), left_ * 0.85) * (0.8 + 0.38 * big);
-      } else if (kind == 11) { c = vec3(0.02, 0.035, 0.035); rough = 0.03; vec2 w = gWorld.xz * 2.3; tilt = vec3(vn(w + uTime * vec2(0.6, 1.4)) - 0.5, 0.0, vn(w * 1.3 - uTime * vec2(1.1, 0.4)) - 0.5) * 0.09; gMirror = 1.0; }
+        vec2 q = vec2(dot(gWorld.xz, vec2(N.z, -N.x)), gWorld.y); grain(q, lay, 0.7, c, rough, tilt); c = dyed(c, tint, lay); vec3 s = texture2D(uSigns, m).rgb; float worn = vKind.w > 0.5 ? 0.45 : 1.0, left_ = 1.0 - worn * (0.34 * smoothstep(0.35, 0.8, fb(q * 0.42 + vKind.z)) + 0.3 * smoothstep(0.62, 0.8, vn(q * 7.0) * 0.5 + 0.5 * fb(q * 1.3 + 4.0))); c = mix(c, s * 0.86 * clamp(0.62 + 0.42 * dot(c, vec3(0.33)) / max(dot(tint, vec3(0.33)), 0.05), 0.5, 1.15), left_ * 0.94) * (0.8 + 0.38 * big); c *= 1.0 - 0.12 * smoothstep(0.42, 0.85, fb(vec2(q.x * 2.6, q.y * 0.16 + big * 4.0)));
+      } else if (kind == 11 && vKind.z > 0.5) { // Moving water: 1 falls down a wall, 2 is a thin film over concrete.
+        if (vKind.z < 1.5) { vec2 q = vec2(m.x * 11.0, m.y * 1.6 + uTime * 5.0); float s = vn(q) * 0.55 + vn(q * vec2(2.3, 1.9) + vec2(3.0, uTime * 3.0)) * 0.45; c = mix(vec3(0.09, 0.12, 0.12), vec3(0.62, 0.66, 0.64), smoothstep(0.42, 0.78, s)); rough = 0.2; tilt = gT * (s - 0.5) * 0.7; }
+        else { float gr; grain(gWorld.xz, 12, 0.6, c, gr, tilt); c = dyed(c, tint, 12) * (0.8 + 0.38 * big); float at = abs(m.x) / max(vKind.w / 50.0, 0.05), edge = smoothstep(1.02, 0.9, at + 1.5 * (fb(gWorld.xz * 0.5) - 0.5) + 0.3 * (vn(gWorld.xz * 2.6) - 0.5)), damp = max(edge, smoothstep(1.9, 1.0, at + 0.8 * (fb(gWorld.xz * 0.9) - 0.5))); vec2 w = gWorld.xz * 2.7; c *= mix(vec3(0.6, 0.55, 0.48), mix(vec3(0.42, 0.4, 0.32), vec3(0.24, 0.26, 0.2), edge), damp); rough = mix(mix(gr * 0.8, 0.45, damp), 0.04, edge); tilt = mix(tilt * 0.5, vec3(vn(w + uTime * vec2(0.9, 1.3)) - 0.5, 0.0, vn(w * 1.4 - uTime * vec2(1.2, 0.5)) - 0.5) * 0.05, edge); gMirror = mix(0.3, 1.0, edge); gCalm = 0.5 * (1.0 - edge); } }
+      else if (kind == 11) { c = vec3(0.02, 0.035, 0.035); rough = 0.03; vec2 w = gWorld.xz * 2.3; tilt = vec3(vn(w + uTime * vec2(0.6, 1.4)) - 0.5, 0.0, vn(w * 1.3 - uTime * vec2(1.1, 0.4)) - 0.5) * 0.09; gMirror = 1.0; }
       else if (kind == 7) {
         float w = max(vKind.z, 4.0) / 100.0, i = floor(m.x / w), e = fract(m.x / w), l = (m.y + h1(i) * 7.0) / 3.4, j = floor(l), id = h2(vec2(i, j)), fine = 1.0 - smoothstep(0.25, 0.9, foot.x / w), fibre = mix(0.5, vn(vec2(m.x * 46.0 + id * 40.0, m.y * 1.7)), 1.0 - smoothstep(0.4, 1.2, foot.x * 46.0)); id = mix(0.5, id, fine); c = tint * mix(0.62, 1.15, id) * (0.72 + 0.5 * fibre); rough = 0.6 + 0.25 * fibre; /* a gap thinner than a pixel is drawn wider and paler */ float W = max(0.045, foot.x / w * 1.2), J = max(0.006, foot.y / 3.4 * 1.2), gap = max(mix(0.06, smoothstep(W, W * 0.33, min(e, 1.0 - e)) * 0.045 / W, fine), smoothstep(J, J * 0.33, min(fract(l), 1.0 - fract(l))) * 0.006 / J * fine); c *= 1.0 - 0.85 * gap; tilt = gT * (smoothstep(0.1, 0.0, 1.0 - e) - smoothstep(0.1, 0.0, e)) * 0.3 * (1.0 - smoothstep(0.03, 0.16, foot.x / w)) + gT * (fibre - 0.5) * 0.1;
-        if (up > 0.6) { float pool = smoothstep(0.58, 0.66, fb(gWorld.xz * 0.45)) * (1.0 - gap) * smoothstep(0.975, 0.995, up); c *= mix(0.62, 0.45, pool); rough = mix(rough * 0.55, 0.05, pool); tilt *= 1.0 - 0.85 * pool; gMirror = pool; gCalm = 0.8 * (1.0 - pool); }
+        if (up > 0.6) { float pool = smoothstep(0.58, 0.66, fb(gWorld.xz * 0.45)) * (1.0 - gap) * smoothstep(0.975, 0.995, up) * flood; c *= mix(1.0, mix(0.62, 0.45, pool), wet); rough = mix(rough, mix(rough * 0.55, 0.05, pool), wet); tilt *= 1.0 - 0.85 * pool; gMirror = pool; gCalm = 0.8 * (1.0 - pool); }
       } else if (kind == 9) {
         // Open ground: rock where it is steep, grass and fallen needles elsewhere.
-        vec3 a, b; float ra, rb; vec3 ta, tb; vec2 g = gWorld.xz; grain(g, 15, 0.9, a, ra, ta); grain(g, 14, 0.9, b, rb, tb); float woods = smoothstep(0.42, 0.58, fb(g * 0.03) + 0.12 * (vn(g * 0.9) - 0.5)); c = mix(a * vec3(0.17, 0.27, 0.075), b * vec3(0.5, 0.52, 0.4), woods); rough = mix(ra, rb, woods); tilt = mix(ta, tb, woods);
-        float cliff = smoothstep(0.8, 0.66, up + 0.12 * (vn(g * 0.8) - 0.5)); if (cliff > 0.01) { vec2 f = abs(N.x) > abs(N.z) ? gWorld.zy : gWorld.xy; vec3 r; float rr; vec3 tr; grain(f, 13, 1.1, r, rr, tr); c = mix(c, r * vec3(0.95, 0.9, 0.85), cliff); rough = mix(rough, rr, cliff); tilt = mix(tilt, tr, cliff); }
-        if (vKind.z > 0.5) { vec3 p; float rp; vec3 tp; grain(g, 3, 0.8, p, rp, tp); c = p * 0.7; rough = rp; tilt = tp; }
+        vec3 a, b; float ra, rb; vec3 ta, tb; vec2 g = gWorld.xz; grain(g, 15, 0.9, a, ra, ta); grain(g, 14, 0.9, b, rb, tb); float woods = smoothstep(0.42, 0.58, fb(g * 0.03) + 0.12 * (vn(g * 0.9) - 0.5)); c = mix(a * uGrass, b * uFloor, woods); rough = mix(ra, rb, woods); tilt = mix(ta, tb, woods);
+        float cliff = smoothstep(0.8, 0.66, up + 0.12 * (vn(g * 0.8) - 0.5));
+        // The second number: 1 is rock by the sea, seen from three sides and blended softly, in beds, pale with salt and dark where it is wet; 2 is bare rock all over.
+        if (vKind.w > 0.5) { float h = gWorld.y + 1.3 * (fb(g * 0.3) - 0.5), near = smoothstep(34.0, 9.0, dist); cliff = vKind.w > 1.5 ? 1.0 : max(cliff, smoothstep(4.2, 2.4, h)); if (cliff > 0.01) {
+          vec3 k = pow(abs(N), vec3(5.0)), P = gWorld + vec3(vn(gWorld.yz * 0.09), vn(g * 0.09 + 5.0), vn(gWorld.xy * 0.09 + 9.0)) * 2.6, r = vec3(0.0), tr = vec3(0.0); k /= k.x + k.y + k.z; float rr = 0.0;
+          for (int i = 0; i < 3; i++) { if (k[i] < 0.04) continue; vec2 f = i == 0 ? P.zy : i == 1 ? P.xz : P.xy; vec3 a1, t1; float b1; grain(f, 13, 1.2, a1, b1, t1); if (near > 0.0) { vec3 a2, t2; float b2; grain(f * 3.3 + 7.0, 13, 0.8, a2, b2, t2); a1 *= mix(1.0, clamp(dot(a2, vec3(0.33)) / uMean[13], 0.35, 1.8), 0.6 * near); t1 += t2 * near; } r += a1 * k[i]; rr += b1 * k[i]; tr += t1 * k[i]; }
+          float bed_ = gWorld.y * 0.17 + 2.6 * fb(g * 0.012) + 0.3 * vn(g * 0.2); r *= uRock * mix(vec3(0.72, 0.64, 0.6), vec3(1.2, 1.14, 1.06), smoothstep(0.25, 0.75, vn(vec2(bed_, 3.0)) * 0.65 + vn(vec2(bed_ * 3.7, 9.0)) * 0.35)); if (vKind.w > 1.5) r *= tint;
+          r = mix(r, vec3(0.47, 0.43, 0.36) * (0.5 + 0.5 * dot(r, vec3(0.33)) / uMean[13]), 0.6 * smoothstep(5.0, 2.6, h) * smoothstep(1.0, 1.7, h)); r *= mix(1.0, 0.4, smoothstep(1.5, 0.8, h)); c = mix(c, r, cliff); rough = mix(rough, rr, cliff); tilt = mix(tilt, tr, cliff); }
+        } else if (cliff > 0.01) { vec2 f = abs(N.x) > abs(N.z) ? gWorld.zy : gWorld.xy; vec3 r; float rr; vec3 tr; grain(f, 13, 1.1, r, rr, tr); c = mix(c, r * uRock, cliff); rough = mix(rough, rr, cliff); tilt = mix(tilt, tr, cliff); }
+        if (vKind.z > 0.5) { vec3 p; float rp; vec3 tp; grain(g, 3, 0.8, p, rp, tp); float flat_ = smoothstep(0.93, 0.965, up + 0.02 * (vn(g * 1.3) - 0.5)); p *= 0.7 * mix(vec3(1.0), vec3(0.6, 0.54, 0.46), wet); c = mix(c * vec3(0.95, 1.0, 0.8), p, flat_); rough = mix(rough, mix(rp, rp * 0.7, wet), flat_); tilt = mix(tilt, tp, flat_); }
         c *= (0.75 + 0.5 * big) * (0.55 + 0.5 * vn(g * 0.7) + 0.35 * vn(g * 3.1)); rough = max(rough, 0.75);
-      } else if (kind == 12) { float s = step(0.5, fract(m.x / max(vKind.w / 100.0, 0.02))); c = vKind.w > 0.5 ? mix(tint, vec3(0.78, 0.72, 0.62), s) : tint; c *= 0.85 + 0.2 * vn(m * 40.0); rough = 0.85; vec3 v = normalize(gWorld - cameraPosition); gGlow += c * vec3(1.0, 0.66, 0.4) * pow(max(dot(v, vec3(0.2178, 0.2504, -0.9433)), 0.0), 2.0) * 0.7 * stillSun(gWorld + v * 0.4, N); }
+      } else if (kind == 12) { float s = step(0.5, fract(m.x / max(vKind.w / 100.0, 0.02))); c = vKind.w > 0.5 ? mix(tint, vec3(0.78, 0.72, 0.62), s) : tint; c *= 0.85 + 0.2 * vn(m * 40.0); rough = 0.85; vec3 v = normalize(gWorld - cameraPosition); gGlow += c * vec3(1.0, 0.66, 0.4) * pow(max(dot(v, uSunDir), 0.0), 2.0) * 0.7 * stillSun(gWorld + v * 0.4, N); }
+      else if (kind == 14) { // Banks, walls and slopes of snow. The first number is how dirty it is, the second how trodden.
+        gToSun = uSunDir; gCut = m; snowy(gWorld, N, dist, smoothstep(0.75, 0.45, up), vKind.w / 255.0, vKind.z / 255.0, tint, c, rough, tilt); }
+      else if (kind == 15) { // Ice: dark and clear or pale and worn by the first number, lit from behind by the second.
+        icy(gWorld, N, dist, vKind.z / 255.0, vKind.w / 255.0, tint, foot, c, rough, tilt, gMirror); gCalm = 0.3; }
+      else if (kind == 16) { // A big screen showing a place on the sign sheet, made of small dots of light. The first number is its brightness, the second how it moves: 0 still, 1 rolling, 2 flickering between pictures.
+        vec4 s = texture2D(uSigns, m); vec2 px = m * vec2(1024.0, 768.0), g = abs(fract(px) - 0.5); float far_ = smoothstep(0.35, 1.1, max(foot.x * 1024.0, foot.y * 768.0)), dots = mix(smoothstep(0.5, 0.2, max(g.x, g.y)) * 1.7, 1.0, far_), sweep = 0.75 + 0.25 * sin(m.y * 90.0 - uTime * 2.3); c = vec3(0.012); rough = 0.25; gGlow += s.rgb * s.rgb * dots * vKind.z * 0.02 * uNight.y * (vKind.w > 0.5 ? sweep : 1.0) * (vKind.w > 1.5 ? 0.55 + 0.45 * step(0.12, h1(floor(uTime * 7.0))) : 1.0); }
+      else if (kind == 17) { // Raised steel plate in sheets. The first number is how rusty it is, the second how rough.
+        vec3 g; float gr; vec3 gt; grain(m, 12, 0.3, g, gr, gt); vec2 e = m * 9.0, i = floor(e), f = fract(e) - 0.5; float turn_ = mod(i.x + i.y, 2.0); vec2 b = turn_ > 0.5 ? vec2(f.x + f.y, f.x - f.y) : vec2(f.x - f.y, f.x + f.y); float near = smoothstep(0.55, 0.2, max(foot.x, foot.y) * 9.0), bar = smoothstep(1.0, 0.75, length(b * vec2(1.7, 5.2))) * near;
+        vec2 sh = abs(fract(m / vec2(1.2, 1.25) + 0.5) - 0.5) * vec2(1.2, 1.25); float seam = smoothstep(max(0.012, foot.x), 0.0, min(sh.x, sh.y)), rust = smoothstep(0.66, 0.4, fb(m * 1.7 + 11.0) + 0.16 * vn(m * 9.0) + 0.55 - vKind.z / 255.0 * 0.75 + 0.1 * bar) , tone = 0.75 + 0.5 * vn(m * 23.0);
+        c = mix(tint * (0.8 + 0.35 * bar) * (0.75 + 0.5 * dot(g, vec3(0.33)) / uMean[12]), mix(vec3(0.21, 0.075, 0.03), vec3(0.32, 0.13, 0.05), vn(m * 5.0)) * tone, rust * 0.9) * (1.0 - 0.65 * seam) * (0.8 + 0.38 * big); gMetal = 0.34 * (1.0 - rust); rough = mix(vKind.w / 255.0, 0.85, rust); tilt = gt; }
       else {
-        grain(m, lay, kind == 4 || kind == 5 ? 0.25 : 1.0, c, rough, tilt); c = kind == 4 || kind == 5 ? tint * (0.8 + 0.4 * dot(c, vec3(0.33)) / MEAN[lay]) : dyed(c, tint, lay);
-        if (kind == 4) { gMetal = vKind.z / 255.0; rough = vKind.w / 255.0 + 0.12 * (big - 0.5); } else if (kind == 5) { rough = max(vKind.w / 255.0, 0.08); float chip = smoothstep(0.7, 0.74, fb(m * 3.1)); c = mix(c, vec3(0.12, 0.08, 0.06), chip * 0.7); }
-        float felt = kind == 0 ? step(0.5, vKind.w) : 0.0;
+        grain(m, lay, kind == 4 || kind == 5 ? 0.25 : 1.0, c, rough, tilt); c = kind == 4 || kind == 5 ? tint * (0.8 + 0.4 * dot(c, vec3(0.33)) / uMean[lay]) : dyed(c, tint, lay);
+        if (kind == 4) { gMetal = vKind.z / 255.0; rough = vKind.w / 255.0 + 0.12 * (big - 0.5); } else if (kind == 5) { rough = max(vKind.w / 255.0, 0.08); float w = vKind.z / 255.0, chip = w > 0.0 ? smoothstep(0.75 - 0.27 * w, 0.8 - 0.27 * w, fb(m * 3.1) * 0.72 + vn(m * 19.0) * 0.28) : smoothstep(0.7, 0.74, fb(m * 3.1)); c = mix(c, w > 0.0 ? vec3(0.13, 0.12, 0.11) : vec3(0.12, 0.08, 0.06), chip * 0.7 * step(vKind.z, 254.0)); /* 255 is new paint; road paint holds glass beads */ gGlow += tint * step(0.001, w) * (1.0 - chip) * 0.035; }
+        float felt = kind == 0 ? step(0.5, vKind.w) * step(vKind.w, 1.5) : 0.0, lime = kind == 0 ? step(1.5, vKind.w) * step(vKind.w, 2.5) : 0.0;
         if (felt > 0.5) { // Rolls of roofing felt: lapped seams, sheets of different ages, and squares of silver paint.
           vec2 g = vec2(m.y / 1.05, m.x / 7.0 + h1(floor(m.y / 1.05)) * 5.0), i = floor(g), e = fract(g); float age = h2(i + 3.0), W = max(0.045, foot.y / 1.05), V = max(0.008, foot.x / 7.0), seam = max(smoothstep(W, W * 0.4, e.x) * 0.045 / W, smoothstep(V, V * 0.4, e.y) * 0.008 / V), silver = step(0.8, h2(floor(m / vec2(3.7, 2.1)) + 17.0)) * smoothstep(0.3, 0.55, fb(m * 1.3 + 5.0));
           c = c * vec3(1.55, 1.45, 1.35) * mix(0.72, 1.25, age) + 0.012; c = mix(c, vec3(0.3, 0.3, 0.29) * (0.7 + 0.5 * vn(m * 9.0)), silver * 0.6); c *= 1.0 - 0.7 * seam; tilt += gB * smoothstep(W * 3.0, 0.0, e.x) * 0.045 / W * 0.25; }
-        c *= 0.8 + 0.38 * big;
+        c *= mix(0.8 + 0.38 * big, 0.92 + 0.14 * big, lime); tilt *= 1.0 - 0.5 * lime; // 2 is fresh limewash: even, and soft in the shade.
+        if (kind == 0 && vKind.w > 2.5) { // 3 is the plaster of an old water channel, by the height above its floor in the first number: joints, a tide line, algae, rust from above, mended places.
+          float h = vKind.z / 182.0, near = smoothstep(120.0, 50.0, dist), wob = 0.1 * (vn(vec2(m.y * 0.7, m.x)) - 0.5), W = max(0.02, foot.y), side = step(0.0, m.x); vec2 g = vec2(m.y / 5.3 + side * 0.4, side), i = floor(g); float e = h2(i + 7.0), x = fract(g.x) * 5.3, inn = smoothstep(0.0, 0.05, min(x - 0.6, 0.6 + 1.0 + 2.2 * e - x)) * smoothstep(0.0, 0.04, min(h - 0.55 + 0.2 * e, 0.75 + 0.5 * e - h) + 0.12 * (vn(m * 3.0) - 0.5));
+          c *= mix(1.0, mix(0.88, 1.06, h1(e * 9.0)), inn * step(0.6, e)); c = mix(c, c * vec3(0.7, 0.76, 0.52), 0.8 * smoothstep(0.5, 0.16, h + wob) * (0.35 + 0.65 * fb(m * vec2(0.8, 0.5))));
+          float run = fb(vec2(m.y * 1.9 + side * 40.0, h * 0.3)) * 0.8 + 0.2 * vn(vec2(m.y * 9.0, h * 1.1)), st = smoothstep(0.55, 0.72, run) * smoothstep(0.35, 1.05, h) * near; c = mix(c, mix(vec3(0.42, 0.2, 0.09), vec3(0.22, 0.24, 0.13), step(0.55, vn(vec2(m.y * 0.21, side * 5.0)))), 0.55 * st);
+          c = mix(c, vec3(0.31, 0.26, 0.17), 0.6 * smoothstep(0.075, 0.02, abs(h - 0.5 - wob))); c *= 1.0 - 0.55 * near * smoothstep(W * 1.6, W * 0.6, abs(fract(m.y / 4.0) - 0.5) * 4.0) * 0.02 / W; c *= 1.0 - 0.1 * smoothstep(0.7, 1.3, h); }
         if (kind == 10) { // Rain streaks and splashed feet of walls. The second coordinate starts at the ground.
           float streak = fb(vec2(m.x * 2.6, m.y * 0.16 + big * 4.0)); c *= 1.0 - 0.17 * smoothstep(0.42, 0.85, streak); c *= mix(0.55, 1.0, smoothstep(0.0, 1.5, m.y + 0.8 * (vn(m * 1.7) - 0.5))); }
-        if (up > 0.7) { float flat_ = smoothstep(0.9, 0.96, up), dip = fb(gWorld.xz * 0.33) + 0.1 * vn(gWorld.xz * 2.1) - 0.05 * felt, pool = smoothstep(0.62, 0.68, dip) * flat_, damp = smoothstep(0.2, 0.6, dip); if (kind == 0) { c *= mix(0.78, 0.5, damp); rough = mix(mix(rough * 0.74, 0.4, damp), 0.03, pool); c *= 1.0 + 0.5 * vTint.a; tilt *= mix(mix(0.9, 0.55, damp), 0.05, pool); gMirror = flat_ * mix(0.5, 1.0, pool); gCalm = 0.7 * (1.0 - pool); } }
+        if (up > 0.7) { float flat_ = smoothstep(0.9, 0.96, up), dip = fb(gWorld.xz * 0.33) + 0.1 * vn(gWorld.xz * 2.1) - 0.05 * felt, pool = smoothstep(0.62, 0.68, dip) * flat_ * flood, damp = smoothstep(0.2, 0.6, dip); if (kind == 0) { /* wet stone goes dark and warm; slopes shed the water */ bool slab = (lay == 2 || lay == 3 || lay == 12) && felt < 0.5, tiled = lay == 10 || lay == 11; if (tiled) c *= mix(1.0, 0.72, wet); float w = wet * mix(0.45, 1.0, flat_); c *= mix(vec3(1.0), mix(0.78, 0.5, damp) * (slab ? vec3(0.8, 0.72, 0.62) : vec3(1.0)), w); rough = mix(rough, mix(mix(rough * 0.74, slab ? 0.47 : 0.4, damp), 0.03, pool), w * mix(0.3, 1.0, flat_)); if (tiled) rough = max(rough, 0.72); c *= 1.0 + 0.5 * vTint.a; tilt *= mix(1.0, mix(mix(0.9, 0.55, damp), 0.05, pool), wet); gMirror = flat_ * mix(slab ? 0.34 : 0.5, 1.0, pool) * wet; gCalm = 0.7 * (1.0 - pool); } }
       }
+      if (uSnow.x > 0.0 && !dry && up > 0.25 && kind != 2 && kind != 3 && kind != 8 && kind != 11 && (kind < 13 || kind == 17)) { // Snow that has settled: rolled into thin crusts between the wheel tracks of a road, heaped up against its sides.
+        bool way = kind == 1 || (vKind.x < 3.5 && kind == 0); float on = way ? uSnow.y : kind == 7 ? uSnow.x * 0.4 : uSnow.x, k = fb(gWorld.xz * 0.5) * 0.7 + 0.22 * vn(gWorld.xz * 4.0) + 0.08 * vn(gWorld.xz * 21.0), soft = max(0.035, dist * 0.0012);
+        if (kind == 1) { float half_ = vKind.z / 20.0, a = abs(m.x), crumb = vn(gWorld.xz * 7.0) * 0.6 + vn(gWorld.xz * 19.0) * 0.4; k = fb(vec2(m.x * 0.85, m.y * 0.13)) * 0.72 + crumb * 0.28 + 0.4 * smoothstep(half_ - 1.7, half_ + 0.1, a) - 0.17 * smoothstep(1.0, 0.25, abs(a - half_ * 0.45)) - 0.1; soft = max(0.025, dist * 0.0012); }
+        float edge = 1.0 - on, cover = smoothstep(edge - soft, edge + soft, k) * smoothstep(0.25, 0.6, up) * step(0.001, on), thin = smoothstep(edge + 0.16, edge, k); if (kind == 1) { c *= 1.0 - 0.3 * smoothstep(edge - 0.09, edge, k); cover *= 1.0 - 0.34 * thin; } if (kind == 5 && vKind.z > 0.5) cover *= 0.25; /* swept off the paint */
+        c = mix(c, vec3(0.76, 0.79, 0.845) * (0.8 + 0.28 * fb(gWorld.xz * 1.3)), cover); rough = mix(rough, 0.85, cover); gMirror *= 1.0 - cover; gMetal *= 1.0 - cover; tilt = mix(tilt, vec3(vn(gWorld.xz * 6.0) - 0.5, 0.0, vn(gWorld.zx * 6.0) - 0.5) * 0.3, cover); }
       // Lamplight that was worked out by hand: under the strings of bulbs on streets, near the shop windows on walls, by the lamps in the tunnel.
-      if (vTint.a > 0.002 && kind != 2 && kind != 3) { float near = kind == 1 ? 0.7 + 0.3 * cos((vM.y - uMarket.x) * 0.48332) : kind == 10 || kind == 6 ? exp(-abs(vM.y - 2.4) * 0.3) : up > 0.9 ? 0.5 : 0.55 + 0.45 * sin(vM.y * 0.785); gGlow += (c + (kind == 1 || up > 0.9 ? 0.028 : 0.0)) * vTint.a * near * vec3(1.0, 0.72, 0.42) * 1.6; }
+      if (vTint.a > 0.002 && kind != 2 && kind != 3 && kind != 16) { float near = kind == 1 ? 0.7 + 0.3 * cos((vM.y - uMarket.x) * 0.48332) : kind == 10 || kind == 6 ? exp(-abs(vM.y - 2.4) * 0.3) : up > 0.9 ? 0.5 : 0.55 + 0.45 * sin(vM.y * 0.785); gGlow += (c + (kind == 1 || up > 0.9 ? 0.028 : 0.0)) * vTint.a * near * vec3(1.0, 0.72, 0.42) * 1.6 * uNight.x; }
       diffuseColor.rgb = c; gRough = clamp(rough, 0.02, 1.0); gTilt = tilt * smoothstep(160.0, 40.0, dist);`,
   });
-  return { uniforms, make };
-}
